@@ -1,0 +1,255 @@
+# Image lifecycle package design
+
+Status: jointly designed with the API owner; independently reviewed. No package
+implementation, release, consumer migration or engine enrollment is claimed.
+This is the package design authority; GUI note 027 records the motivating work.
+
+## Purpose and consumers
+
+Create `container-tools/packages/image-lifecycle/`, a dependency-free Python
+3.11+ sibling of linux-idmap, with distribution name `image-lifecycle` and import
+name `image_lifecycle` (proposed names, not registry availability claims).
+Share bounded Docker inspection, protection/exclusion and exact retirement.
+Repositories keep their own image identity and obsolescence rules.
+
+The inspected consumers require different policies:
+
+| Consumer | Authoritative selection/protection | Package use |
+| --- | --- | --- |
+| NMR API | OCI revision receipts; runtime admission; service readiness | Runtime preview/apply and successful deployment history |
+| NMR GUI | Web publication receipts; npm fingerprints; runtime readiness | Runtime preview/apply and history; dependency selection stays native |
+| nmr-provider-tools | Current checker/bootstrap/recipe fingerprints; staged and borrower IID receipts | Retire obsolete build outputs without deployment history |
+| magnet-deploy | Product/model inputs; retained generation bundles; grace period | Protect selected runner/provider images and recovery generations |
+
+Sources inspected: GUI docker/operations/image_cleanup.py and Make integration;
+API tools/host/cleanup_images.py and integration-targets.mk; provider-tools
+operations/docker/image_retirement.py and image_lifecycle.sh; magnet-deploy
+scripts/retire-images.py. auto-cleanup b29623b and container-tools c3fd1ba supply
+existing integration/release evidence. These are source observations, not proof
+that the new package works in any consumer.
+
+No Compose, Git, tag grammar, project name, age limit or keep-two rule belongs in
+the core. No plugin discovery, policy DSL, daemon service, network package install,
+SSH client, volume deletion or shared-cache pruning belongs in v1.
+
+## Authorities and public surface
+
+Trusted native adapters discover their entire owned inventory, admit receipts,
+compute retention and read native retained-input records. The package validates
+Docker metadata and mechanical safety; it cannot authenticate repository intent
+from labels or a JSON list alone. All callers already control the selected
+Docker engine; this is cooperative lifecycle safety, not tenant isolation.
+
+Use a Python library initially. All four inspected retirement implementations
+already run Python. Existing Make commands call small repository-owned adapters;
+they keep their operator-facing command names and JSON contracts. Do not add a
+generic CLI that loads policies, parses shell command strings or trusts saved
+candidate lists as fresh deletion authority. A dedicated CLI needs a concrete
+consumer that cannot use this interface before it is added.
+
+Conceptual public operations (names may change during implementation review):
+
+| Operation | Responsibility |
+| --- | --- |
+| Session(endpoint, state_directory, mode) | Bind one local daemon/operator, acquire shared or exclusive exclusion, read common protection |
+| operation.begin / settle / reconcile | Persist a barrier before uncertain daemon dispatch and clear it only on proven settlement |
+| inspect_images / container_images | Complete bounded validated snapshots, including every stopped/running container |
+| preview(policy) | Call native inventory/retention code under exclusion; combine with common protection; return immutable plan |
+| apply(plan, policy) | Recompute complete native selection and state; demand exact plan equality before any removal; revalidate each original candidate |
+| protection.replace(owner, hold, ids) / release(owner, hold) | Change one named protection set under exclusive exclusion, preserving all other holds |
+| deployment.begin / success / reconcile | Optional history helper over the same protection state, never a second inventory |
+
+`policy` is ordinary caller code, not a discovered plugin. It receives validated
+inspection access and returns admitted image snapshots, native decisions/reasons
+and protected IDs derived from its actual authorities. It is called again at
+apply and before each removal to catch new images changing keep-newest policy,
+source selections changing, or native retained receipts becoming unreadable.
+A native failure refuses further deletion rather than returning an empty set.
+
+ImageInfo exposes full local ID, exact tags/digests, creation time and labels.
+Plan contains format version, daemon ID, native admitted inventory/decisions,
+container/protection snapshot and ordered effective decisions. Use immutable
+Python values with a deterministic JSON projection; no parallel provenance
+index, copied source manifest, event log or extra hash protocol is required.
+Native keep decisions cannot be overridden by the core. Container/common holds
+can only turn a native remove into retain. Extra tags/digests are conservatively
+retained in v1; deleting shared/public aliases needs separate qualification.
+
+After initial whole-plan comparison, per-image refresh permits only still-safe
+members of the original removal set. Own completed removals are expected state
+changes, not a reason to silently add newly eligible candidates. Unexpected
+native/engine/protection changes stop further deletion and require a new plan.
+
+## Engine host, exclusion and state
+
+Execute on Linux on the engine host, with one explicitly selected Unix Docker
+endpoint. For remote operation, SSH into that host and invoke its maintained
+entrypoint. No remote Docker endpoint or cross-SSH file-descriptor transport in
+v1. Rootless/rootful engine identity is inspected, never inferred from a context
+name; endpoint aliases must resolve to the same canonical state and lock.
+
+Provision one absolute state directory for that daemon and its designated
+operator account, outside checkouts. Do not select it from client HOME or
+create one silently for each checkout. Validate owner, permissions, symlinks,
+file types and daemon binding. Different accounts execute the same operator's
+entrypoint or fail; multiuser privilege administration is outside the package.
+The participating launchers must all use that directory. Direct Docker clients
+or unregistered directories cannot be mechanically controlled by this library.
+
+The directory holds one stable lock and one atomically replaced state document.
+Every session honors the union of all enrolled protection, even a caller that
+does not use deployment history. State contains a format version, daemon ID and
+stable owner records plus unresolved-operation barriers. Each owner has named holds containing sorted unique full
+local image-ID sets. Deployment history additionally records current, previous
+successful and recovery sets in its owner record; union these directly rather
+than mirroring them into generic holds. Owner IDs are explicit stable lifecycle
+identities, never checkout paths, source revisions or mutable tags.
+
+Native retained bundles/receipts remain authoritative with their owners. A
+policy reads its own records, but cannot discover another owner's private need.
+A durable cross-owner dependency therefore publishes a shared hold before
+releasing exclusive exclusion, derived from the native bundle/receipt. Reconcile
+or release that claim only from the native authority; unreadable evidence never
+clears it. The hold projects only required image IDs, not a copy of the bundle or
+its selection rules. Same-owner native needs may remain direct policy inputs.
+
+A stable owner groups a lifecycle, but each concurrently live consumer/run or
+standalone output gets its own hold ID. Replace/release affects only that exact
+(owner, hold) pair, never all holds by owner or prefix. Two checkouts sharing a
+recipe must not overwrite each other. Releasing one hold cannot remove another.
+Unknown ownership, missing referenced images or unreadable enrolled/native
+protection refuses retirement. Protection never authorizes deletion ownership.
+
+Read-only borrowing holds a shared lock from input resolution until use ends or
+container/durable protection takes over. Build/publication, state changes,
+deployment and retirement use exclusive exclusion initially. No shared-to-
+exclusive upgrades: select an exclusive operation from its start when a durable
+handoff is needed. Shared read/use sessions cannot mutate state. This permits
+concurrent tests while serializing consequential handoffs; leases are not needed.
+
+Acquire daemon exclusion before native repository locks in one fixed order.
+Nested maintained commands receive verified inherited lock authority; a Boolean
+skip-lock flag is insufficient. Independent entrypoints acquire exclusion.
+Qualify descriptor inheritance and interruption through actual Make/Python/shell
+chains. Lock authority must survive children that can still publish, replace or
+start image use. File-descriptor inheritance can cover live client processes, but
+cannot cover daemon work that outlives them. Before dispatching such mutations,
+persist a reconciliation-required operation barrier under exclusion. It names
+the owner, unique operation and native recovery evidence needed to establish
+settlement; it is not an event log. Known image holds alone are insufficient
+when a build has not produced its output ID. Fresh sessions detect the barrier
+and refuse conflicting work; inspection/reconciliation remain available. Clear
+it only after native evidence proves client/daemon work settled and protection
+state is durable. A timeout, parent death, elapsed age or PID disappearance is
+not that proof. Where the engine/native adapter cannot prove settlement, leave
+the barrier unresolved and require explicit engine-quiescence recovery under
+separately authorized operator actions. Do not promise automatic crash recovery.
+
+Bootstrap is an explicit lock-only initialization/reconciliation operation: bind
+the daemon, inspect evidence, initialize state without requiring it beforehand.
+Ordinary operations refuse absent/corrupt state; corrupt state is not silently
+reset. State writes use atomic replacement plus file/directory fsync; the lock
+inode is never replaced. No TTL or automatic claim expiry in v1: a crashed owner
+may require explicit reconciliation, and elapsed time is not proof of release.
+
+## Optional deployment history
+
+This helper is for API/GUI and other real deployers, not a requirement that all
+images have been deployed. Native code supplies verified actual image sets.
+
+1. Under exclusive exclusion build/admit the candidate. Before releasing a
+   standalone build, persist its output protection for the stable owner.
+2. Before replacement effects, persist recovery protection for current,
+   predecessor and candidate IDs. Preserve unrelated holds/recovery attempts.
+3. Invoke native deployment/readiness checks under the same exclusion. This can
+   include a multi-service image set; container names are not the package model.
+4. Record success only for verified actual state. A-to-A preserves predecessor;
+   A-to-B rotates A to previous only after B succeeds. API success plus GUI
+   failure records each component's actual outcome.
+5. Reconcile only recovery IDs resolved by that operation, then preview/apply
+   automatic retirement under the same exclusion. Failed/interrupted operations
+   keep unresolved protection. Never clear all recovery because one up succeeded.
+
+First adoption observes current containers and proven prior outcomes; uncertain
+old releases enter recovery rather than invented successful history. Keeping an
+old image set does not promise database/configuration compatibility or implement
+service rollback. History helper actions are not a deployment orchestration DSL.
+
+## Failures, effects and command authority
+
+All Docker subprocesses use argv, an explicit endpoint, no implicit pull/build,
+bounded output and deadlines. A timeout is uncertain dispatch, not absence.
+Malformed, oversized, duplicate or incomplete metadata refuses further effects.
+Plans bind immutable IDs and complete observed facts, not retargetable aliases.
+
+Remove one full ID at a time with --no-prune, never force. Reinspect metadata,
+policy eligibility, all container borrowers, protection and daemon identity
+immediately before removal, then verify absence on the same daemon. Cooperating
+clients share exclusion; Docker refusal remains evidence against a late conflict.
+
+Results distinguish confirmed removed IDs, retained IDs/reasons and unresolved
+removal attempts. Preserve the primary failure and any subsequent verification/
+cleanup failure. Signal/cancellation never emits success. SIGKILL cannot promise
+a final report: durable protection plus fresh reconciliation governs retries.
+Report logical sizes separately from physical reclaimed bytes.
+
+## Host cleaner coexistence
+
+Existing auto-cleanup inventory accepts repository digests, not these local IDs;
+it scans the entire daemon using age/free-space selection. It always runs image
+retention and has no assumed image-disable option. Do not silently import it,
+export a second drifting inventory, or enroll a daemon as part of this package.
+
+Inspect actual enrollment before activation. If the same daemon has a host
+collector, integrate it with the same local-ID protection and lock and exclude
+this managed set from its deletion selection, or leave the new automatic path
+disabled pending an explicit operating-policy change. A union of API/GUI claims
+is not coverage for the entire daemon. Idle base/dependency inputs still need
+their own host-collector protection. This gate applies before image-use safety
+claims as well as before automatic retirement claims.
+
+## Acceptance, release and adoption
+
+Required proofs cover the actual installed package, not copied-source mocks:
+
+- Two repositories/checkouts borrow one ID before container creation; release
+  of one hold leaves the other. Concurrent shared users work; retirement cannot
+  enter. A retains an old output used only by B's native generation plus shared
+  hold, with no container; B's release/reconciliation alone can release its need.
+- Keep-newest changes after preview; a moved tag, wrong daemon, malformed native
+  receipt, oversized/incomplete Docker response and unreadable generation refuse.
+- A recipe with many current outputs and a repo with no deployments need no
+  invented deployment history. Native grace-period policy remains unchanged.
+- A-to-A, failed A-to-B, partial multi-service replacement and independent
+  component success preserve the right image sets. Standalone outputs survive.
+- Kill before/after each persistent write, image dispatch and readiness handoff,
+  including before a candidate ID exists; surviving daemon work leaves a durable
+  barrier and image-starting children cannot race a newly admitted operation. Bootstrap, repeat
+  apply, partial deletion and reconciliation preserve unrelated owners.
+- An ordinary new repository uses existing Python calls without package changes;
+  different receipt labels/retention rules require only its native adapter.
+- Unmanaged, container-used, extra-tag/digest and common-held images survive;
+  unknown collector enrollment blocks activation until inspected/reconciled.
+
+Package tests use fake engine/process/state failure boundaries and a disposable
+real Docker engine for lock/identity/removal behavior. Run installed-consumer
+acceptance for API and GUI; third-consumer provider/magnet fixtures prove the
+public model without claiming adoption there. Shell launchers need actual
+nested-command qualification, not only mocked descriptor tests.
+
+Use container-tools' pinned build/test and wheel/sdist review discipline, with
+an explicit separate package identity and package-specific release selection.
+Current release scripts name linux-idmap; they need deliberate extension rather
+than reusing its version or assuming multi-package release support exists.
+Consumers admit the same released artifact and hash through explicit dependency
+preparation. No normal command installs a package or imports a sibling checkout.
+
+First share behavior-preserving preview/apply mechanics with native selectors;
+then integrate qualified history/exclusion across both API/GUI standalone and
+wizard-called entrypoints before automatic activation. Keep native keep-two and
+other conservative rules until history acceptance passes. Every participating
+borrower, publisher and retirement path must use the common exclusion/protection
+before cross-repository safety or automatic retirement is activated. Delete
+displaced inspection/removal mechanics as their consumers migrate. No compatible facade
+is retained without an actual external consumer. Production activation and
+publishing remain separate authorized operations.
