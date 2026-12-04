@@ -5,7 +5,9 @@ The host-namespace precondition and Unix-socket stat are substituted (this
 sandbox forbids socket creation). Process identity, command supervision, observation
 and retirement are the production code.
 """
+
 import json
+from dataclasses import replace
 import os
 from pathlib import Path
 import signal
@@ -25,48 +27,68 @@ from linux_idmap._probe_process import ProbeProcesses
 from linux_idmap._probe_model import Bounds, ProbeFailure, ProbeRequest, ResourceState
 from linux_idmap.probe import probe_identity
 
+
 class OperationFaultTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.state_path = self.root / "engine.json"
+
         self.state_path.write_text(json.dumps({"calls": [], "container": None}))
         self.bin = self.root / "bin"
+
         self.bin.mkdir()
         fixture = Path(__file__).parent / "fixtures" / "fake_docker.py"
+
         # Execute the read-only fixture while temporary state remains on noexec /tmp.
         (self.bin / "docker").symlink_to(fixture)
+
         (self.bin / "python3").symlink_to(sys.executable)
         (self.root / "engine.sock").touch()
+
         def fixture_socket_identity(path):
             metadata = Path(path).stat()
+
             return FileIdentity.of(metadata)
+
         self.enterContext(patch("linux_idmap._docker._socket_identity", side_effect=fixture_socket_identity))
-        self.enterContext(patch.dict(os.environ, {
-            "PATH": str(self.bin) + os.pathsep + os.environ["PATH"],
-            "LINUX_IDMAP_TEST_STATE": str(self.state_path),
-        }))
+
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                {
+                    "PATH": str(self.bin) + os.pathsep + os.environ["PATH"],
+                    "LINUX_IDMAP_TEST_STATE": str(self.state_path),
+                },
+            )
+        )
+
         self.enterContext(patch.object(ProbeProcesses, "reader_evidence", new=self.reader_evidence))
         self.addCleanup(self.kill_fixture_processes)
+
         # Leave acquisition scheduling room; guarded commands launch several clients.
         # Command/cleanup/lifetime use production defaults. Tight timeout behavior
         # is tested separately in test_docker.py.
         self.request = ProbeRequest(
-            endpoint="unix://" + str(self.root / "engine.sock"), image="approved:local",
-            interpreter="/opt/image/bin/python", user_uid=1000, user_gid=2000,
+            endpoint="unix://" + str(self.root / "engine.sock"),
+            image="approved:local",
+            interpreter="/opt/image/bin/python",
+            user_uid=1000,
+            user_gid=2000,
             bounds=Bounds(operation_seconds=60),
         )
 
     @staticmethod
     def reader_evidence(_guard=None):
         proc = Path("/proc").stat()
-        return ReaderEvidence(4026531837, FileIdentity.of(proc),
-                            os.getpid(), threading.get_native_id())
+
+        return ReaderEvidence(4026531837, FileIdentity.of(proc), os.getpid(), threading.get_native_id())
 
     def state(self):
         return json.loads(self.state_path.read_text())
 
     def configure(self, **values):
         state = self.state()
+
         state.update(values)
         self.state_path.write_text(json.dumps(state))
 
@@ -84,65 +106,124 @@ class OperationFaultTests(unittest.TestCase):
         for pid in self.state().get("client_pids", []):
             try:
                 argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+
                 if str(self.bin / "docker").encode() in argv:
                     os.kill(pid, signal.SIGKILL)
             # silent-defaults: allow-contract -- A vanished fixture client needs no signal; other cleanup errors remain visible.
             except (FileNotFoundError, ProcessLookupError):
                 pass
+
         # silent-defaults: allow-contract -- The fixture records probe processes only after start; absence means cleanup has no modeled process to kill.
         for process in self.state().get("probe_processes", []):
             directory = Path(f"/proc/{process['pid']}")
+
             try:
                 argv = (directory / "cmdline").read_bytes().split(b"\0")
+
                 if process["token"].encode() in argv:
                     os.kill(process["pid"], signal.SIGTERM)
             except (FileNotFoundError, ProcessLookupError):
                 continue
+
             # The fake daemon's children are adopted by the test environment's
             # init after the CLI exits. Verify they are reaped, not just killed.
             deadline = time.monotonic() + 3
-            while directory.exists() and time.monotonic() < deadline:
+
+            while directory.exists() and (time.monotonic() < deadline):
                 time.sleep(0.01)
+
             self.assertFalse(directory.exists(), msg="fixture probe was not reaped")
 
     def failure(self, cancel=None):
         with self.assertRaises(ProbeFailure) as caught:
             probe_identity(self.request, cancel=cancel)
+
         report = caught.exception.as_dict()
+
         self.assertNotIn("uid_map", report)
         self.assertNotIn("gid_map", report)
         self.assertNotIn("SECRET", json.dumps(report))
         self.assertTrue(caught.exception.problem.message)
+
         if caught.exception.retirement.state != ResourceState.NOT_CREATED:
             self.assertIsNotNone(caught.exception.handle)
             self.assertEqual(self.request.endpoint, caught.exception.handle.endpoint)
             self.assertRegex(caught.exception.handle.operation_token, r"^[0-9a-f]{32}$")
+
         return caught.exception
 
     def test_success_uses_selected_endpoint_and_retires_real_probe_process(self):
         result = probe_identity(self.request)
+
         # The fixture explicitly substitutes qualification for both observation and reference.
         expected = IdMap(list(parse_id_map(Path("/proc/self/uid_map").read_bytes()))).translate(os.getuid())
+
         self.assertEqual(expected, result.uid_map.translate(os.getuid()))
         self.assertIsNone(self.state()["container"])
         self.assertEqual(1, len(self.calls("create")))
         self.assertEqual(1, len(self.calls("rm")))
-        self.assertTrue(all(call["endpoint"] == self.request.endpoint
-                            for call in self.state()["calls"]))
+        self.assertTrue(all((call["endpoint"] == self.request.endpoint) for call in self.state()["calls"]))
         self.assertFalse(self.calls("context"))
 
     def test_lost_create_reply_reconciles_without_second_creation(self):
         self.configure(hang_after="create")
         failure = self.failure()
+
         self.assert_fault_reached("create")
         self.assertEqual("timeout", failure.problem.category)
         self.assertEqual(ResourceState.RETIRED, failure.retirement.state)
         self.assertEqual(1, len(self.calls("rm")))
         self.assertIsNone(self.state()["container"])
 
+    def test_late_create_after_empty_token_lookup_retires_exact_candidate(self) -> None:
+        self.configure(hang_after="create", defer_create_lookups=1)
+        probe_failure = self.failure()
+
+        self.assert_fault_reached("create")
+        self.assertEqual("timeout", probe_failure.problem.category)
+        self.assertEqual(ResourceState.RETIRED, probe_failure.retirement.state)
+        self.assertEqual((), probe_failure.retirement.problems)
+        self.assertEqual("c" * 64, probe_failure.handle.container_id)
+        self.assertEqual(["absent", "created"], self.state()["creation_observations"])
+        self.assertFalse(self.calls("start"))
+        self.assertEqual(1, len(self.calls("rm")))
+        self.assertEqual("c" * 64, self.calls("rm")[0]["args"][-1])
+        self.assertIsNone(self.state()["container"])
+
+        token_filter = "label=linux-idmap.token=" + probe_failure.handle.operation_token
+
+        self.assertEqual([token_filter, token_filter], [call["args"][-1] for call in self.calls("ls")[:2]])
+
+    def test_ambiguous_late_create_candidates_remain_unresolved(self) -> None:
+        self.configure(hang_after="create", defer_create_lookups=1, ambiguous_candidates=True)
+        probe_failure = self.failure()
+
+        self.assert_fault_reached("create")
+        self.assertEqual("timeout", probe_failure.problem.category)
+        self.assertEqual(ResourceState.UNRESOLVED, probe_failure.retirement.state)
+        self.assertIsNone(probe_failure.handle.container_id)
+        self.assertEqual(["absent", "created"], self.state()["creation_observations"])
+        self.assertFalse(self.calls("start"))
+        self.assertFalse(self.calls("rm"))
+        self.assertIsNotNone(self.state()["container"])
+
+    def test_late_candidate_with_wrong_image_is_never_removed(self) -> None:
+        self.configure(hang_after="create", defer_create_lookups=1, wrong_created_image=True)
+        probe_failure = self.failure()
+
+        self.assert_fault_reached("create")
+        self.assertEqual("timeout", probe_failure.problem.category)
+        self.assertEqual(ResourceState.UNRESOLVED, probe_failure.retirement.state)
+        self.assertEqual("ownership", probe_failure.retirement.problems[0].category)
+        self.assertEqual(["absent", "created"], self.state()["creation_observations"])
+        self.assertFalse(self.calls("start"))
+        self.assertFalse(self.calls("rm"))
+        self.assertIsNotNone(self.state()["container"])
+
     def test_lost_start_reply_still_retires_live_probe(self):
         self.configure(hang_after="start")
         failure = self.failure()
+
         self.assert_fault_reached("start")
         self.assertEqual("timeout", failure.problem.category)
         self.assertEqual(ResourceState.RETIRED, failure.retirement.state)
@@ -151,17 +232,24 @@ class OperationFaultTests(unittest.TestCase):
 
     def test_lost_remove_reply_can_confirm_absence_without_repeating_remove(self):
         self.configure(hang_after="rm")
+
         try:
             result = probe_identity(self.request)
         finally:
             self.assert_fault_reached("rm")
+
         self.assertEqual("c" * 64, result.container_id)
         self.assertIsNone(self.state()["container"])
 
-    def test_hidden_creation_stays_uncertain_without_duplicate_creation(self):
+    def test_hidden_creation_stays_uncertain_without_duplicate_creation(self) -> None:
+        self.request = replace(self.request, bounds=replace(self.request.bounds, cleanup_seconds=1))
+
         self.configure(hang_after="create", hide_container=True)
         failure = self.failure()
+
         self.assert_fault_reached("create")
+        self.assertEqual("timeout", failure.problem.category)
+        self.assertFalse(self.calls("start"))
         self.assertEqual(ResourceState.UNRESOLVED, failure.retirement.state)
         self.assertFalse(self.calls("rm"))
         self.assertIsNotNone(self.state()["container"])
@@ -170,33 +258,43 @@ class OperationFaultTests(unittest.TestCase):
     def test_foreign_token_is_never_removed(self):
         self.configure(foreign_token=True)
         failure = self.failure()
+
         self.assertEqual("ownership", failure.problem.category)
         self.assertEqual(ResourceState.UNRESOLVED, failure.retirement.state)
         self.assertFalse(self.calls("rm"))
         self.assertIsNotNone(self.state()["container"])
 
     def test_unreadable_maps_do_not_prevent_removal_of_verified_owned_probe(self):
-        with patch.object(ProbeProcesses, "observe", side_effect=IdentityError("process-identity", "probe maps unavailable")) as observe:
+        with patch.object(
+            ProbeProcesses,
+            "observe",
+            side_effect=IdentityError("process-identity", "probe maps unavailable")
+        ) as observe:
             failure = self.failure()
+
         observe.assert_called_once()
         self.assertEqual(1, len(self.calls("rm")))
         self.assertEqual("process-identity", failure.problem.category)
         self.assertEqual(ResourceState.RETIRED, failure.retirement.state)
         self.assertIsNone(self.state()["container"])
 
-
     def test_container_absence_without_process_retirement_never_releases_maps(self):
         self.configure(leave_process_alive=True)
         original = ProbeProcesses.process_retired
         checked_live_process = False
+
         def observe_retirement(guard, identity):
             nonlocal checked_live_process
             retired = original(guard, identity)
+
             if not retired:
                 checked_live_process = True
+
             return retired
+
         with patch.object(ProbeProcesses, "process_retired", new=observe_retirement):
             failure = self.failure()
+
         self.assertTrue(checked_live_process, "real process retirement check was not reached")
         self.assertEqual(1, len(self.calls("rm")))
         self.assertIsNone(self.state()["container"])
@@ -206,6 +304,7 @@ class OperationFaultTests(unittest.TestCase):
     def test_changed_engine_never_authorizes_removal_on_replacement(self):
         self.configure(change_engine_after_create=True)
         failure = self.failure()
+
         self.assertEqual(ResourceState.UNRESOLVED, failure.retirement.state)
         self.assertEqual(1, len(self.calls("create")))
         self.assertFalse(self.calls("start"))
@@ -218,20 +317,27 @@ class OperationFaultTests(unittest.TestCase):
         cancellation = threading.Event()
         stop = threading.Event()
         reached_creation = threading.Event()
+
         def cancel_created():
             while not stop.is_set():
                 if self.state().get("container") is not None:
                     reached_creation.set()
                     cancellation.set()
+
                     return
+
                 stop.wait(0.01)
+
         watcher = threading.Thread(target=cancel_created)
+
         watcher.start()
+
         try:
             failure = self.failure(cancel=cancellation)
         finally:
             stop.set()
             watcher.join(timeout=2)
+
         self.assertFalse(watcher.is_alive())
         self.assertTrue(reached_creation.is_set())
         self.assert_fault_reached("create")

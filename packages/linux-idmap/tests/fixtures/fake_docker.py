@@ -4,6 +4,7 @@
 This is not a Docker emulator or real-engine qualification. It exercises the
 actual subprocess transport and /proc reader under interrupted client replies.
 """
+
 import json
 import os
 from pathlib import Path
@@ -21,6 +22,7 @@ IMAGE = "sha256:" + "a" * 64
 
 def save(state):
     temporary = STATE.with_suffix(".tmp")
+
     temporary.write_text(json.dumps(state))
     temporary.replace(STATE)
 
@@ -32,40 +34,64 @@ def option(args, name, default=None):
 args = sys.argv[1:]
 state = json.loads(STATE.read_text())
 endpoint = option(args, "--host")
-while args and args[0] in ("--host", "--config"):
+
+while args and (args[0] in ("--host", "--config")):
     args = args[2:]
+
 kind = args[1] if args[0] in ("image", "container") else args[0]
+
 # silent-defaults: allow-contract -- Initialize the persistent fixture command log on its first invocation.
 state.setdefault("calls", []).append({"kind": kind, "args": args, "endpoint": endpoint})
+
 # silent-defaults: allow-contract -- Initialize the persistent fixture client inventory on its first invocation.
 state.setdefault("client_pids", []).append(os.getpid())
+
 result = ""
 status = 0
 
 if args[0] == "info":
     # silent-defaults: allow-contract -- The fixture daemon identity is stable until an engine-change fault explicitly replaces it.
-    result = json.dumps({"daemon_id": state.get("daemon", "fixture-engine"), "security_options": [], "root_dir": "/fixture/docker", "driver": "overlay2", "os_type": "linux"})
+    result = json.dumps(
+        {
+            "daemon_id": state.get("daemon", "fixture-engine"),
+            "security_options": [],
+            "root_dir": "/fixture/docker",
+            "driver": "overlay2",
+            "os_type": "linux",
+        }
+    )
 elif args[:2] == ["image", "inspect"]:
     result = json.dumps([IMAGE, None])
 elif args[:2] == ["container", "create"]:
-    labels = dict(args[i + 1].split("=", 1) for i, value in enumerate(args) if value == "--label")
+    labels = dict(args[i + 1].split("=", 1) for (i, value) in enumerate(args) if value == "--label")
     image_index = args.index(IMAGE)
+
     state["container"] = {
-        "cid": CID, "name": "/" + option(args, "--name"), "image_id": IMAGE,
+        "cid": CID,
+        "name": "/" + option(args, "--name"),
+        "image_id": IMAGE,
         "token": labels["linux-idmap.token"],
-        "owner": labels["linux-idmap.operation"], "pid": 0,
-        "running": False, "started_at": "",
+        "owner": labels["linux-idmap.operation"],
+        "pid": 0,
+        "running": False,
+        "started_at": "",
         "user": option(args, "--user"),
         # silent-defaults: allow-contract -- The model encodes explicit host namespace selection as Docker does; otherwise inspect returns the default empty string.
         "userns_mode": "host" if "--userns=host" in args else "",
-        "entrypoint": [option(args, "--entrypoint")], "command": args[image_index + 1:],
+        "entrypoint": [option(args, "--entrypoint")],
+        "command": args[image_index + 1 :],
         "mounts": [],
         "isolation": {
-            "AutoRemove": "--rm" in args, "NetworkMode": option(args, "--network"),
-            "ReadonlyRootfs": "--read-only" in args, "CapDrop": [option(args, "--cap-drop")],
+            "AutoRemove": "--rm" in args,
+            "NetworkMode": option(args, "--network"),
+            "ReadonlyRootfs": "--read-only" in args,
+            "CapDrop": [option(args, "--cap-drop")],
             "SecurityOpt": [option(args, "--security-opt")],
-            "Privileged": False, "PidMode": "", "CapAdd": None,
-            "Devices": [], "DeviceRequests": None,
+            "Privileged": False,
+            "PidMode": "",
+            "CapAdd": None,
+            "Devices": [],
+            "DeviceRequests": None,
             "RestartPolicy": {"Name": option(args, "--restart", "no"), "MaximumRetryCount": 0},
             "Memory": int(option(args, "--memory", "0")),
             "MemorySwap": int(option(args, "--memory-swap", "0")),
@@ -73,65 +99,104 @@ elif args[:2] == ["container", "create"]:
             "NanoCpus": int(Decimal(option(args, "--cpus", "0")) * 1_000_000_000),
         },
     }
+
     if state.get("foreign_token"):
         state["container"]["token"] = "f" * 32
+
     if state.get("change_engine_after_create"):
         state["daemon"] = "different-engine"
+
+    if state.get("wrong_created_image"):
+        state["container"]["image_id"] = "sha256:" + "b" * 64
+
+    if "defer_create_lookups" in state:
+        # The daemon commits after the timed-out client and its first token lookup.
+        state["pending_container"] = state.pop("container")
+
+        state["creation_observations"] = []
+
     result = CID
 elif args[:2] == ["container", "start"]:
     container = state["container"]
+
     process = subprocess.Popen(
         [sys.executable, "-c", "import time; time.sleep(90)", container["token"]],
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
         start_new_session=True,
     )
+
     # silent-defaults: allow-contract -- Initialize the persistent fixture probe inventory only when the first modeled start creates a process.
     state.setdefault("probe_processes", []).append({"pid": process.pid, "token": container["token"]})
+
     container.update(pid=process.pid, running=True, started_at="fixture-start")
     result = CID
 elif args[:2] == ["container", "ls"]:
+    if "pending_container" in state:
+        if state["defer_create_lookups"]:
+            state["defer_create_lookups"] -= 1
+
+            state["creation_observations"].append("absent")
+        else:
+            state["container"] = state.pop("pending_container")
+
+            state["creation_observations"].append("created")
+
     container = state.get("container")
     selector = option(args, "--filter", "")
+
     if container and not state.get("hide_container"):
-        if selector == "id=" + CID or selector == "label=linux-idmap.token=" + container["token"]:
+        if (selector == ("id=" + CID)) or (selector == ("label=linux-idmap.token=" + container["token"])):
             result = CID
+
+            if state.get("ambiguous_candidates"):
+                result += "\n" + "d" * 64
 elif args[:2] == ["container", "inspect"]:
     container = state.get("container")
+
     if container:
         evidence = dict(container)
         fields = re.findall(r'"([A-Za-z]+)":{{json \.HostConfig\.', option(args, "--format", ""))
-        evidence["isolation"] = {key: value for key, value in container["isolation"].items() if key in fields}
+        evidence["isolation"] = {key: value for (key, value) in container["isolation"].items() if key in fields}
         result = json.dumps(evidence)
     else:
         status = 1
 elif args[:2] == ["container", "rm"]:
     container = state.get("container")
+
     if state.get("deny_remove"):
         status = 1
-    elif container and args[-1] == container["cid"]:
+    elif container and (args[-1] == container["cid"]):
         if container["pid"] and not state.get("leave_process_alive"):
             try:
                 os.kill(container["pid"], signal.SIGTERM)
             # silent-defaults: allow-contract -- The modeled probe may already have exited; removal of its container still succeeds.
             except ProcessLookupError:
                 pass
+
         state["container"] = None
     else:
         status = 1
 else:
     status = 1
 
-hang = state.get("hang_after") == kind
+hang = (state.get("hang_after") == kind)
+
 if hang:
     state["hang_after"] = None
     state["fault_reached"] = kind  # Saved with the mutation, before withholding its reply.
+
 save(state)
+
 if hang:
     # The mutation is visible before the real CLI subprocess is timed out/killed.
     time.sleep(20)
+
 if status:
     print("SECRET engine diagnostics must not escape", file=sys.stderr)
 else:
     # silent-defaults: allow-contract -- Docker fixture replies have a trailing newline only when a nonempty reply exists.
     sys.stdout.write(result + ("\n" if result else ""))
+
 sys.exit(status)
