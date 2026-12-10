@@ -342,11 +342,10 @@ class CommandTests(unittest.TestCase):
         for failed_phase in ("initial engine identity", "approved image inspection"):
 
             def transport(argv, *, purpose, **kwargs):
-                program = (
-                    "import sys; sys.stderr.write('SECRET'); sys.exit(9)"
-                    if purpose == failed_phase
-                    else "print(" + repr(json.dumps(info)) + ")"
-                )
+                if purpose == failed_phase:
+                    program = "import sys; sys.stderr.write('SECRET'); sys.exit(9)"
+                else:
+                    program = "print(" + repr(json.dumps(info)) + ")"
 
                 return _run_command([sys.executable, "-I", "-S", "-B", "-c", program], purpose=purpose, **kwargs)
 
