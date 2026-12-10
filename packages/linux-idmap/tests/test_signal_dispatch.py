@@ -1,4 +1,5 @@
 """A real signal can interrupt CPython after it has already created a child."""
+
 import subprocess
 import sys
 import unittest
@@ -47,7 +48,7 @@ with tempfile.TemporaryDirectory() as directory:
         sys.settrace(after_spawn)
         try:
             _run_command([sys.executable, '-I', '-S', '-B', '-c', program, str(marker)],
-                         env=os.environ, timeout=2, mutation=True)
+                         purpose="test command", env=os.environ, timeout=2, mutation=True)
         except DockerError as error:
             observed = error
         else:
@@ -82,18 +83,25 @@ with tempfile.TemporaryDirectory() as directory:
                 raise AssertionError('fixture child was not reaped')
 '''
 
+
 class SignalDispatchTests(unittest.TestCase):
     def test_signal_oserror_after_spawn_keeps_mutation_uncertain(self):
         import linux_idmap
         from pathlib import Path
+
         source = str(Path(linux_idmap.__file__).parent.parent)
+
         for error_name in ('OSError', 'TimeoutError'):
             with self.subTest(error_name=error_name):
                 result = subprocess.run(
                     [sys.executable, '-I', '-S', '-B', '-c', PROGRAM, source, error_name],
-                    capture_output=True, text=True, timeout=8,
+                    capture_output=True,
+                    text=True,
+                    timeout=8,
                 )
+
                 self.assertEqual(0, result.returncode, result.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()
