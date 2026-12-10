@@ -27,7 +27,7 @@ make packages/linux-idmap/download DOCKER_CONTEXT=generic WHEELHOUSE=/path/to/wh
 make publish/prepare DOCKER_CONTEXT=generic TAG=vX.Y.Z WHEELHOUSE=/path/to/wheelhouse
 ```
 
-Review `release-artifacts/vX.Y.Z/artifacts/`, the build/test logs and the authored note. After installing `gh` and `jq` and configuring GitHub access, publish the **same reviewed directory** without rebuilding it:
+Review `release-artifacts/vX.Y.Z/artifacts/`, the build/test logs and the authored note. After installing `gh` and configuring GitHub access, publish the **same reviewed directory** without rebuilding it:
 
 ```sh
 make publish/release TAG=vX.Y.Z

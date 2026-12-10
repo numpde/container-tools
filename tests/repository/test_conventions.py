@@ -28,62 +28,78 @@ def has_early_guard(source, *, package_marker=False, guard_module="tools.contain
     cannot start work. An initializer with imports or other statements must guard.
     """
     statements = ast.parse(source).body
+
     if (
-        statements
-        and isinstance(statements[0], ast.Expr)
-        and isinstance(statements[0].value, ast.Constant)
-        and isinstance(statements[0].value.value, str)
+        (statements) and
+        isinstance(statements[0], ast.Expr) and
+        isinstance(statements[0].value, ast.Constant) and
+        isinstance(statements[0].value.value, str)
     ):
         statements = statements[1:]
-    if package_marker and not statements:
+
+    if package_marker and (not statements):
         return True
+
     while (
-        statements
-        and isinstance(statements[0], ast.ImportFrom)
-        and statements[0].level == 0
-        and statements[0].module == "__future__"
+        (statements) and
+        isinstance(statements[0], ast.ImportFrom) and
+        (statements[0].level == 0) and
+        (statements[0].module == "__future__")
     ):
         statements = statements[1:]
+
     if len(statements) < 2:
         return False
-    imported, called = statements[:2]
+
+    (imported, called) = statements[:2]
+
     return (
-        isinstance(imported, ast.ImportFrom)
-        and imported.level == 0
-        and imported.module == guard_module
-        and len(imported.names) == 1
-        and imported.names[0].name == "require_container"
-        and imported.names[0].asname is None
-        and isinstance(called, ast.Expr)
-        and isinstance(called.value, ast.Call)
-        and isinstance(called.value.func, ast.Name)
-        and called.value.func.id == "require_container"
-        and not called.value.args
-        and not called.value.keywords
+        isinstance(imported, ast.ImportFrom) and
+        (imported.level == 0) and
+        (imported.module == guard_module) and
+        (len(imported.names) == 1) and
+        (imported.names[0].name == "require_container") and
+        (imported.names[0].asname is None) and
+        isinstance(called, ast.Expr) and
+        isinstance(called.value, ast.Call) and
+        isinstance(called.value.func, ast.Name) and
+        (called.value.func.id == "require_container") and
+        (not called.value.args) and
+        (not called.value.keywords)
     )
 
 
 def unguarded_sources(root):
     """Include new production files automatically, without scanning upstream or fixtures."""
     sources = {path for name in ("tools", "tests/repository", "src") for path in (root / name).rglob("*.py")}
+
     # The shared guard must be importable before its caller checks the marker.
     sources.discard(root / "tools" / "container_guard.py")
+
+    # The native publisher projects captured response JSON on the host, where
+    # requiring worker-container admission would contradict its actual caller.
+    sources.discard(root / "tools" / "github_release.py")
+
     failures = [
         str(path.relative_to(root))
         for path in sorted(sources)
-        if not has_early_guard(path.read_text(), package_marker=path.name == "__init__.py")
+        if not has_early_guard(path.read_text(), package_marker=(path.name == "__init__.py"))
     ]
+
     return failures
 
 
 def make_targets(source):
     """Read literal root-Makefile targets; recipes and variable assignments are excluded."""
     targets = {}
+
     for line in source.splitlines():
         match = re.match(r"^([A-Za-z0-9_./% -]+):(?!=)(.*)$", line)
+
         if match and not match[1].startswith("."):
             for name in match[1].split():
                 targets[name] = match[2].split("#", 1)[0].split()
+
     return targets
 
 
@@ -94,57 +110,76 @@ class RepositoryConventionTests(unittest.TestCase):
 
     def test_public_make_targets_are_hierarchical_and_test_aggregates_both_suites(self):
         targets = make_targets((ROOT / "Makefile").read_text())
+
         self.assertTrue(targets, msg="Makefile target inventory is empty")
+
         for name in targets:
             if name not in ("tests", "help"):
                 self.assertRegex(name, r"^[a-z][a-z0-9_-]*(/[a-z][a-z0-9_-]*)+$")
+
         self.assertTrue({"tests/repository"} <= targets.keys())
         self.assertIn("tests/unit/linux-idmap", targets)
+
         # The aggregate executes both suites in one shell after selecting its
         # engine, rather than invoking separate prompts for each prerequisite.
         aggregate = (ROOT / "Makefile").read_text()
+
         self.assertIn("bash tools/repository.sh tests/repository", aggregate)
         self.assertIn("bash tools/repository.sh tests/unit/linux-idmap", aggregate)
 
 
 class ConventionDetectionTests(unittest.TestCase):
-    GUARD = "from tools.container_guard import require_container\nrequire_container()\n"
+    GUARD = (
+        "from tools.container_guard import require_container\n"
+        "require_container()\n"
+    )
 
     def test_missing_late_conditional_and_rebound_guards_fail(self):
         for source in (
             "import pickle\n",
             "import pickle\n" + self.GUARD,
             "from .__future__ import annotations\n" + self.GUARD,
-            "if True:\n    from tools.container_guard import require_container\n    require_container()\n",
-            "from tools.container_guard import require_container\nrequire_container = lambda: None\nrequire_container()\n",
+            "if True:\n"
+            "    from tools.container_guard import require_container\n"
+            "    require_container()\n",
+            "from tools.container_guard import require_container\n"
+            "require_container = lambda: None\n"
+            "require_container()\n",
         ):
             with self.subTest(source=source):
                 self.assertFalse(has_early_guard(source))
 
     def test_canonical_guard_allows_module_documentation_and_future_import(self):
-        source = '"""Worker responsibility."""\nfrom __future__ import annotations\n' + self.GUARD + "import pickle\n"
+        source = ('"""Worker responsibility."""\n'
+            'from __future__ import annotations\n') + self.GUARD + "import pickle\n"
+
         self.assertTrue(has_early_guard(source))
 
     def test_only_empty_or_documentation_package_markers_are_exempt(self):
         for source in ("", '"""Package marker."""\n'):
             self.assertTrue(has_early_guard(source, package_marker=True))
             self.assertFalse(has_early_guard(source))
+
         self.assertFalse(has_early_guard("import pickle\n", package_marker=True))
         self.assertTrue(has_early_guard(self.GUARD + "import pickle\n", package_marker=True))
 
     def test_new_nested_workers_and_future_package_enter_inventory(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+
             for name in (
                 "tools/container_guard.py",
+                "tools/github_release.py",
                 "tools/new/worker.py",
                 "src/model.py",
                 "src/input_geometry.py",
                 "tests/repository/nested/test_new.py",
             ):
                 path = root / name
+
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("import pickle\n")
+
             self.assertEqual(
                 [
                     "src/input_geometry.py",
@@ -154,7 +189,9 @@ class ConventionDetectionTests(unittest.TestCase):
                 ],
                 unguarded_sources(root),
             )
+
             (root / "tools/new/worker.py").write_text(self.GUARD)
+
             self.assertEqual(
                 ["src/input_geometry.py", "src/model.py", "tests/repository/nested/test_new.py"],
                 unguarded_sources(root),
@@ -162,8 +199,13 @@ class ConventionDetectionTests(unittest.TestCase):
 
     def test_target_parser_ignores_recipes_and_assignments(self):
         targets = make_targets(
-            ".PHONY: test test/unit\nROOT := /workspace\ntest: test/unit test/repository\n\techo unexpected: text\ntest/unit test/repository:\n"
+            ".PHONY: test test/unit\n"
+            "ROOT := /workspace\n"
+            "test: test/unit test/repository\n"
+            "\techo unexpected: text\n"
+            "test/unit test/repository:\n"
         )
+
         self.assertEqual({"test": ["test/unit", "test/repository"], "test/unit": [], "test/repository": []}, targets)
 
 

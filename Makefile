@@ -76,6 +76,7 @@ help:
 	  'make tests/repository/runtime Inspect checker container grants.' \
 	  'make tests/repository/command Print the checker command.' \
 	  'make tests/unit/linux-idmap Run linux-idmap tests in the checker.' \
+	  'make tests/repository/publish Run release publication contracts in the checker.' \
 	  'make checks/base-image/download Acquire the pinned base through Docker.' \
 	  'make checks/dependencies/download WHEELHOUSE=... NETWORK_INTERFACE=... Acquire checker dependencies.' \
 	  'make checks/dependencies/check WHEELHOUSE=... Verify cached dependencies.' \
@@ -115,6 +116,10 @@ tests:
 
 tests/repository:
 	bash tools/repository.sh tests/repository
+
+.PHONY: tests/repository/publish
+tests/repository/publish:
+	bash tools/repository.sh tests/repository/publish
 
 tests/repository/quality:
 	bash tools/repository.sh tests/repository/quality

@@ -18,6 +18,7 @@ top_level=.
 python_path=/workspace
 case "$1" in
     tests/repository) suite=tests/repository ;;
+    tests/repository/publish) suite=tests/repository/test_publish.py ;;
     tests/repository/quality) suite=tests/repository/quality ;;
     tests/repository/provisioning) suite=tests/repository; pattern='test_checker*.py' ;;
     tests/repository/runtime) suite=tests/repository/test_container_port_runtime.py ;;

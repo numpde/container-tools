@@ -151,8 +151,7 @@ done
 if ! git show "$commit:$note_path" | cmp -s -- "$scratch/release-notes.md" -; then
     fail 'Prepared release prose differs from the committed authored note; prepare the intended source again.'
 fi
-command -v jq >/dev/null || fail 'Install the jq host prerequisite before publishing.'
-[[ $(jq -er '.source_revision' "$scratch/assets/$record") == "$commit" ]] || fail 'Prepared artifacts must identify the current committed source.'
+[[ $(python3 -I -S -B -c 'import json,sys; print(json.load(open(sys.argv[1]))["source_revision"])' "$scratch/assets/$record") == "$commit" ]] || fail 'Prepared artifacts must identify the current committed source.'
 
 verify_qualified_artifacts() {
     local marker checksum name extra
@@ -189,11 +188,21 @@ done < "$scratch/url-rewrites"
 native 'GitHub repository inspection' 30 gh repo view "$push_url" --json nameWithOwner --jq .nameWithOwner > "$scratch/repository"
 repository=$(cat "$scratch/repository")
 [[ $repository == numpde/container-tools ]] || fail 'Origin must identify numpde/container-tools.'
+# GitHub's REST tag endpoint omits drafts; GraphQL includes both release states.
+release_query='query($owner: String!, $name: String!, $tag: String!) {
+    repository(owner: $owner, name: $name) {
+        release(tagName: $tag) { databaseId tagName isDraft }
+    }
+}'
 resource_status=0
-native 'existing GitHub release inspection' 30 gh api --hostname github.com --include "repos/$repository/releases/tags/$tag" > "$scratch/existing-release" 2> "$scratch/existing-release.stderr" || resource_status=$?
-if [[ $resource_status == 0 ]]; then fail 'This GitHub release already exists; published assets must never be replaced.'; fi
-[[ $resource_status == 1 ]] && head -n 1 "$scratch/existing-release" | tr -d '\r' | grep -Eq '^HTTP/[0-9.]+ 404( |$)' \
-    || fail 'Cannot establish release absence; inspect the retained response before retrying.'
+native 'existing GitHub release inspection' 30 gh api --hostname github.com graphql \
+    -f owner="${repository%/*}" -f name="${repository#*/}" -f tag="$tag" -f query="$release_query" > "$scratch/existing-release" 2> "$scratch/existing-release.stderr" || resource_status=$?
+release_observation=$(python3 -I -S -B "$root/tools/github_release.py" lookup "$resource_status" "$scratch/existing-release")
+case $release_observation in
+    absent) ;;
+    exists) fail 'This GitHub release already exists; draft and published assets must never be replaced.' ;;
+    *) fail 'Cannot establish release absence; inspect the retained response before retrying.' ;;
+esac
 if git show-ref --verify --quiet "refs/tags/$tag"; then
     tag_object=$(git rev-parse "refs/tags/$tag")
 else
@@ -207,9 +216,17 @@ require_unchanged_source
 native 'release tag push' 120 git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push "$push_url" "$tag_object:refs/tags/$tag"
 native 'draft release creation' 120 gh release create "$tag" --repo "$repository" --verify-tag --draft --title "linux-idmap $version" \
     --notes-file "$scratch/release-notes.md" "$scratch/assets/"* "$scratch/release-build.log" "$scratch/release-test.log"
-native 'uploaded draft acquisition' 120 gh release download "$tag" --repo "$repository" --dir "$scratch/downloaded"
-downloaded=("$scratch/downloaded/"*)
-[[ ${#downloaded[@]} == 7 ]] || fail 'Downloaded draft asset set differs from the seven qualified public files.'
+native 'created draft identification' 30 gh api --hostname github.com graphql \
+    -f owner="${repository%/*}" -f name="${repository#*/}" -f tag="$tag" -f query="$release_query" > "$scratch/created-draft.json"
+draft_id=$(python3 -I -S -B "$root/tools/github_release.py" draft-id "$tag" "$scratch/created-draft.json")
+native 'uploaded draft inspection' 30 gh api --hostname github.com "repos/$repository/releases/$draft_id" > "$scratch/draft.json"
+python3 -I -S -B "$root/tools/github_release.py" assets "$draft_id" "$tag" "$scratch/draft.json" \
+    "${names[@]}" release-build.log release-test.log > "$scratch/draft.assets"
+mkdir -- "$scratch/downloaded"
+while IFS=$'\t' read -r asset_id name; do
+    native 'uploaded draft asset acquisition' 120 gh api --hostname github.com -H 'Accept: application/octet-stream' \
+        "repos/$repository/releases/assets/$asset_id" > "$scratch/downloaded/$name"
+done < "$scratch/draft.assets"
 for name in "${names[@]}"; do
     cmp -- "$scratch/assets/$name" "$scratch/downloaded/$name" \
         || fail 'Downloaded artifact differs from the qualified bytes; retain the draft for inspection.'
@@ -218,5 +235,6 @@ for name in release-build.log release-test.log; do
     cmp -- "$scratch/$name" "$scratch/downloaded/$name" \
         || fail 'Downloaded qualification log differs; retain the draft for inspection.'
 done
-native 'verified release publication' 30 gh release edit "$tag" --repo "$repository" --draft=false
+native 'verified release publication' 30 gh api --hostname github.com --method PATCH "repos/$repository/releases/$draft_id" -F draft=false > "$scratch/published.json"
+python3 -I -S -B "$root/tools/github_release.py" published "$draft_id" "$tag" "$scratch/published.json"
 printf 'Published https://github.com/%s/releases/tag/%s\n' "$repository" "$tag"
