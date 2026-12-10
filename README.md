@@ -38,7 +38,9 @@ Both commands accept an explicit override: `OUTPUT=/canonical/empty/private/dire
 Rerunning publication with the same committed source and qualified directory
 can resume a matching unpublished draft. The publisher checks its title, notes
 and existing asset bytes, uploads only missing assets, then verifies the complete
-draft and publishes it. A mismatch or an already published release stops for
-inspection; existing assets are never replaced.
+draft and publishes it. If publication succeeded but its acknowledgement was
+lost, the same command verifies the public release's source tag, metadata and
+complete asset bytes without remote writes. A mismatch stops for inspection;
+existing assets are never replaced.
 
 The build dependency advisory snapshot in `requirements/linux-idmap-build-advisories.json` records an exact-version PyPI check at its stated time; it is not a current or complete security audit.

@@ -21,7 +21,7 @@ from pathlib import Path
 
 
 class PublicationTests(unittest.TestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         temporary = tempfile.TemporaryDirectory()
 
         self.addCleanup(temporary.cleanup)
@@ -88,7 +88,14 @@ class PublicationTests(unittest.TestCase):
         self.bin = Path("tests/fixtures/publish-tools").resolve()
 
     # silent-defaults: allow-contract -- Existing tests exercise explicit paths; new release-layout tests request the documented per-tag default.
-    def run_publisher(self, scenario, action, *, default_paths=False, path_overrides=None):
+    def run_publisher(
+        self,
+        scenario: str,
+        action: str,
+        *,
+        default_paths: bool = False,
+        path_overrides: dict[str, str] | None = None
+    ) -> subprocess.CompletedProcess[str]:
         environment = {
             "PATH": os.pathsep.join((str(self.bin), str(Path(sys.executable).parent), os.defpath)),
             "TMPDIR": str(self.root),
@@ -123,7 +130,7 @@ class PublicationTests(unittest.TestCase):
             check=False,
         )
 
-    def test_default_release_directory_is_private_versioned_and_reused_by_publication(self):
+    def test_default_release_directory_is_private_versioned_and_reused_by_publication(self) -> None:
         (self.root / "pool").mkdir()
         prepared = self.run_publisher("publish", "prepare", default_paths=True)
 
@@ -145,7 +152,7 @@ class PublicationTests(unittest.TestCase):
             self.trace.read_text()
         )
 
-    def test_default_preparation_refuses_stale_outputs_and_unsafe_parents(self):
+    def test_default_preparation_refuses_stale_outputs_and_unsafe_parents(self) -> None:
         (self.root / "pool").mkdir()
         location = self.root / "release-artifacts"
 
@@ -178,7 +185,7 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(2, linked.returncode)
         self.assertFalse((external / "v0.2.0").exists())
 
-    def test_default_publication_never_creates_missing_release_outputs(self):
+    def test_default_publication_never_creates_missing_release_outputs(self) -> None:
         missing = self.run_publisher("publish", "release", default_paths=True)
 
         self.assertEqual(2, missing.returncode)
@@ -187,7 +194,7 @@ class PublicationTests(unittest.TestCase):
         if self.trace.exists():
             self.assertNotIn("gh ", self.trace.read_text())
 
-    def test_explicit_empty_release_paths_do_not_fall_back_to_default(self):
+    def test_explicit_empty_release_paths_do_not_fall_back_to_default(self) -> None:
         (self.root / "pool").mkdir()
 
         for (action, variable) in (("prepare", "OUTPUT_INPUT"), ("release", "ARTIFACTS_INPUT")):
@@ -197,7 +204,7 @@ class PublicationTests(unittest.TestCase):
                 self.assertEqual(2, result.returncode, msg=result.stderr)
                 self.assertFalse((self.root / "release-artifacts").exists())
 
-    def test_prepare_keeps_authored_note_and_qualified_files_without_github_access(self):
+    def test_prepare_keeps_authored_note_and_qualified_files_without_github_access(self) -> None:
         (self.root / "prepared").mkdir(mode=0o700)
         (self.root / "pool").mkdir()
         result = self.run_publisher("publish", "prepare")
@@ -208,7 +215,7 @@ class PublicationTests(unittest.TestCase):
         self.assertIn("make publish/release TAG=v0.2.0 ARTIFACTS=", result.stdout)
         self.assertNotIn("gh ", self.trace.read_text())
 
-    def test_missing_duplicate_or_symlinked_authored_note_blocks_preparation(self):
+    def test_missing_duplicate_or_symlinked_authored_note_blocks_preparation(self) -> None:
         for scenario in ("missing", "duplicate", "symlink"):
             with self.subTest(scenario=scenario):
                 if scenario == "missing":
@@ -238,7 +245,7 @@ class PublicationTests(unittest.TestCase):
                         "\n"
                         "The reader-facing change.\n")
 
-    def test_modified_prepared_note_cannot_reach_github(self):
+    def test_modified_prepared_note_cannot_reach_github(self) -> None:
         (self.inputs / "release-notes.md").write_text("changed note\n")
         result = self.run_publisher("publish", "release")
 
@@ -246,14 +253,14 @@ class PublicationTests(unittest.TestCase):
         self.assertIn("prose differs", result.stderr)
         self.assertNotIn("gh ", self.trace.read_text())
 
-    def test_uncommitted_note_cannot_be_prepared_even_if_status_is_clean(self):
+    def test_uncommitted_note_cannot_be_prepared_even_if_status_is_clean(self) -> None:
         result = self.run_publisher("uncommitted-note", "prepare")
 
         self.assertEqual(2, result.returncode, msg=result.stderr)
         self.assertIn("regular file in the committed source", result.stderr)
         self.assertNotIn("gh ", self.trace.read_text())
 
-    def test_different_or_unreadable_committed_note_cannot_be_prepared(self):
+    def test_different_or_unreadable_committed_note_cannot_be_prepared(self) -> None:
         for scenario in ("different-committed-note", "git-show-error"):
             with self.subTest(scenario=scenario):
                 result = self.run_publisher(scenario, "prepare")
@@ -262,14 +269,14 @@ class PublicationTests(unittest.TestCase):
                 self.assertIn("must match the file committed", result.stderr)
                 self.assertNotIn("gh ", self.trace.read_text())
 
-    def test_committed_symlink_cannot_supply_a_regular_worktree_note(self):
+    def test_committed_symlink_cannot_supply_a_regular_worktree_note(self) -> None:
         result = self.run_publisher("committed-symlink", "prepare")
 
         self.assertEqual(2, result.returncode, msg=result.stderr)
         self.assertIn("regular file in the committed source", result.stderr)
         self.assertNotIn("gh ", self.trace.read_text())
 
-    def test_preparation_captures_committed_note_if_worktree_changes_after_admission(self):
+    def test_preparation_captures_committed_note_if_worktree_changes_after_admission(self) -> None:
         (self.root / "prepared").mkdir(mode=0o700)
         (self.root / "pool").mkdir()
         result = self.run_publisher("note-after-admission", "prepare")
@@ -282,7 +289,7 @@ class PublicationTests(unittest.TestCase):
             (self.root / "prepared/release-notes.md").read_bytes()
         )
 
-    def test_matching_url_rewrite_or_unreadable_configuration_stops_before_github(self):
+    def test_matching_url_rewrite_or_unreadable_configuration_stops_before_github(self) -> None:
         for scenario in ("matching", "config-error"):
             with self.subTest(scenario=scenario):
                 self.trace.unlink(missing_ok=True)
@@ -295,7 +302,7 @@ class PublicationTests(unittest.TestCase):
                 self.assertNotIn("gh ", calls)
                 self.assertNotIn("git push", calls)
 
-    def test_existing_release_and_uncertain_api_result_never_push(self):
+    def test_existing_release_and_uncertain_api_result_never_push(self) -> None:
         for scenario in ("existing", "api-error", "api-aborted", "malformed", "invalid-json"):
             with self.subTest(scenario=scenario):
                 self.trace.unlink(missing_ok=True)
@@ -384,6 +391,71 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(0, resumed.returncode, msg=resumed.stderr)
         self.assertEqual(6, self.trace.read_text().count("--method POST"))
 
+    def test_publication_with_lost_acknowledgement_is_confirmed_without_remote_writes(self) -> None:
+        interrupted = self.run_publisher("publish-ack-lost", "release")
+
+        self.assertNotEqual(0, interrupted.returncode)
+        self.assertTrue(Path(str(self.trace) + ".published").exists())
+        uploaded = Path(str(self.trace) + ".uploads")
+        prior_assets = {path.name: path.read_bytes() for path in uploaded.iterdir()}
+
+        self.trace.write_text("")
+        resumed = self.run_publisher("publish", "release")
+
+        self.assertEqual(0, resumed.returncode, msg=resumed.stderr)
+        self.assertIn("Confirmed already published", resumed.stdout)
+        calls = self.trace.read_text()
+
+        self.assertIn("tagCommit { oid }", calls)
+        self.assertIn("releases/assets/", calls)
+
+        for forbidden in (
+            "git tag",
+            "refs/tags/",
+            "release create",
+            "--method POST",
+            "--method PATCH",
+            "--method DELETE",
+        ):
+            self.assertNotIn(forbidden, calls)
+
+        self.assertEqual(prior_assets, {path.name: path.read_bytes() for path in uploaded.iterdir()})
+
+    def test_public_release_mismatch_is_refused_without_remote_writes(self) -> None:
+        for scenario in (
+            "resume-wrong-title",
+            "resume-wrong-notes",
+            "resume-duplicate",
+            "resume-not-uploaded",
+            "unexpected-asset",
+            "resume-wrong-bytes",
+            "wrong-draft-tag",
+            "wrong-remote-tag",
+            "missing-asset",
+        ):
+            with self.subTest(scenario=scenario):
+                self.reset_remote_fixture()
+                self.assertNotEqual(0, self.run_publisher("publish-ack-lost", "release").returncode)
+
+                if scenario == "missing-asset":
+                    (Path(str(self.trace) + ".uploads") / "release-test.log").unlink()
+
+                self.trace.write_text("")
+                resumed = self.run_publisher(scenario, "release")
+
+                self.assertNotEqual(0, resumed.returncode)
+                calls = self.trace.read_text()
+
+                for forbidden in (
+                    "git tag",
+                    "refs/tags/",
+                    "release create",
+                    "--method POST",
+                    "--method PATCH",
+                    "--method DELETE",
+                ):
+                    self.assertNotIn(forbidden, calls)
+
     def test_draft_metadata_changed_during_resume_is_not_published(self) -> None:
         self.assertNotEqual(0, self.run_publisher("create-ack-lost", "release").returncode)
         self.trace.write_text("")
@@ -395,7 +467,7 @@ class PublicationTests(unittest.TestCase):
         self.assertIn("--method POST", calls)
         self.assertNotIn("--method PATCH", calls)
 
-    def test_ambiguous_draft_or_roster_never_downloads_or_publishes(self):
+    def test_ambiguous_draft_or_roster_never_downloads_or_publishes(self) -> None:
         for scenario in ("draft-unknown", "wrong-draft-tag", "unexpected-asset"):
             with self.subTest(scenario=scenario):
                 result = self.run_publisher(scenario, "release")
@@ -408,7 +480,7 @@ class PublicationTests(unittest.TestCase):
                 shutil.rmtree(str(self.trace) + ".uploads")
                 self.trace.unlink()
 
-    def test_existing_tag_at_another_commit_cannot_be_pushed(self):
+    def test_existing_tag_at_another_commit_cannot_be_pushed(self) -> None:
         result = self.run_publisher("wrong-tag", "release")
 
         self.assertEqual(2, result.returncode, msg=result.stderr)
@@ -418,7 +490,7 @@ class PublicationTests(unittest.TestCase):
         self.assertNotIn("git push", calls)
         self.assertNotIn("gh release create", calls)
 
-    def test_duplicate_malformed_or_incomplete_receipts_never_reach_github(self):
+    def test_duplicate_malformed_or_incomplete_receipts_never_reach_github(self) -> None:
         for receipts in (
             self.receipts + self.receipts.splitlines()[0] + "\n",
             self.receipts.replace("QUALIFIED_SHA256 ", "QUALIFIED_SHA256 broken ", 1),
@@ -433,7 +505,7 @@ class PublicationTests(unittest.TestCase):
                 self.assertRegex(result.stderr, "artifact receipt|artifact name|all five artifact hashes")
                 self.assertNotIn("gh ", self.trace.read_text())
 
-    def test_downloaded_artifact_change_leaves_the_release_draft(self):
+    def test_downloaded_artifact_change_leaves_the_release_draft(self) -> None:
         result = self.run_publisher("corrupt", "release")
 
         self.assertEqual(2, result.returncode, msg=result.stderr)
@@ -442,14 +514,14 @@ class PublicationTests(unittest.TestCase):
         self.assertIn("repos/numpde/container-tools/releases/assets/", calls)
         self.assertNotIn("--method PATCH repos/numpde/container-tools/releases/1234 -F draft=false", calls)
 
-    def test_uncertain_publication_is_not_retried_or_reported_as_success(self):
+    def test_uncertain_publication_is_not_retried_or_reported_as_success(self) -> None:
         result = self.run_publisher("publish-error", "release")
 
         self.assertNotEqual(0, result.returncode, msg=result.stderr)
         self.assertNotIn("Published https://", result.stdout)
         self.assertEqual(1, self.trace.read_text().count("--method PATCH"))
 
-    def test_only_byte_verified_assets_are_made_public(self):
+    def test_only_byte_verified_assets_are_made_public(self) -> None:
         result = self.run_publisher("publish", "release")
 
         self.assertEqual(0, result.returncode, msg=result.stderr)
@@ -470,7 +542,7 @@ class PublicationTests(unittest.TestCase):
 
         self.assertIn("-F draft=false", calls)
 
-    def test_unknown_native_retirement_stops_before_any_tag_or_draft_effect(self):
+    def test_unknown_native_retirement_stops_before_any_tag_or_draft_effect(self) -> None:
         (self.root / "tools/inference_native.sh").write_text("""inference_native() {
     local operation=$1 status=0
     shift 3
@@ -497,7 +569,7 @@ class PublicationTests(unittest.TestCase):
         self.assertNotIn("gh release create", calls)
         self.assertNotIn(":refs/tags/v0.2.0", calls)
 
-    def test_failed_git_status_cannot_be_treated_as_clean_source(self):
+    def test_failed_git_status_cannot_be_treated_as_clean_source(self) -> None:
         result = self.run_publisher("status-error", "release")
 
         self.assertEqual(2, result.returncode, msg=result.stderr)

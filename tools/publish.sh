@@ -191,7 +191,7 @@ repository=$(cat "$scratch/repository")
 # GitHub's REST tag endpoint omits drafts; GraphQL includes both release states.
 release_query='query($owner: String!, $name: String!, $tag: String!) {
     repository(owner: $owner, name: $name) {
-        release(tagName: $tag) { databaseId tagName isDraft }
+        release(tagName: $tag) { databaseId tagName isDraft tagCommit { oid } }
     }
 }'
 resource_status=0
@@ -199,14 +199,18 @@ native 'existing GitHub release inspection' 30 gh api --hostname github.com grap
     -f owner="${repository%/*}" -f name="${repository#*/}" -f tag="$tag" -f query="$release_query" > "$scratch/existing-release" 2> "$scratch/existing-release.stderr" || resource_status=$?
 release_observation=$(python3 -I -S -B "$root/tools/github_release.py" lookup "$resource_status" "$scratch/existing-release")
 draft_id=
+release_state=absent
 case $release_observation in
     absent) ;;
     exists)
-        draft_id=$(python3 -I -S -B "$root/tools/github_release.py" draft-id "$tag" "$scratch/existing-release") \
-            || fail 'This release is not an identified unpublished draft; published assets must never be replaced.'
+        observed_identity=$(python3 -I -S -B "$root/tools/github_release.py" identity "$tag" "$commit" "$scratch/existing-release") \
+            || fail 'Cannot identify the release and its qualified source; no remote writes were attempted.'
+        read -r draft_id release_state <<< "$observed_identity"
+        validation=resumable-assets
+        if [[ $release_state == published ]]; then validation=published-assets; fi
         native 'inspect resumable GitHub draft' 30 gh api --hostname github.com \
             "repos/$repository/releases/$draft_id" > "$scratch/existing-draft.json"
-        python3 -I -S -B "$root/tools/github_release.py" resumable-assets "$draft_id" "$tag" \
+        python3 -I -S -B "$root/tools/github_release.py" "$validation" "$draft_id" "$tag" \
             "linux-idmap $version" "$scratch/release-notes.md" "$scratch/existing-draft.json" \
             "${names[@]}" release-build.log release-test.log > "$scratch/existing-assets"
         mkdir -- "$scratch/previously-uploaded"
@@ -216,11 +220,16 @@ case $release_observation in
             qualified_file=$scratch/assets/$name
             if [[ $name == release-build.log || $name == release-test.log ]]; then qualified_file=$scratch/$name; fi
             cmp -- "$qualified_file" "$scratch/previously-uploaded/$name" \
-                || fail 'Existing draft bytes differ from the qualified release; no assets were uploaded or replaced.'
+                || fail 'Existing release bytes differ from the qualified release; no remote writes were attempted.'
         done < "$scratch/existing-assets"
         ;;
     *) fail 'Cannot establish release absence; inspect the retained response before retrying.' ;;
 esac
+if [[ $release_state == published ]]; then
+    require_unchanged_source
+    printf 'Confirmed already published https://github.com/%s/releases/tag/%s\n' "$repository" "$tag"
+    exit
+fi
 if git show-ref --verify --quiet "refs/tags/$tag"; then
     tag_object=$(git rev-parse "refs/tags/$tag")
 else
@@ -237,7 +246,9 @@ if [[ -z $draft_id ]]; then
         --notes-file "$scratch/release-notes.md" "$scratch/assets/"* "$scratch/release-build.log" "$scratch/release-test.log"
     native 'created draft identification' 30 gh api --hostname github.com graphql \
         -f owner="${repository%/*}" -f name="${repository#*/}" -f tag="$tag" -f query="$release_query" > "$scratch/created-draft.json"
-    draft_id=$(python3 -I -S -B "$root/tools/github_release.py" draft-id "$tag" "$scratch/created-draft.json")
+    observed_identity=$(python3 -I -S -B "$root/tools/github_release.py" identity "$tag" "$commit" "$scratch/created-draft.json")
+    read -r draft_id release_state <<< "$observed_identity"
+    [[ $release_state == draft ]] || fail 'The created release is already public; retry to verify it without publication writes.'
 else
     for name in "${names[@]}" release-build.log release-test.log; do
         [[ ! -f $scratch/previously-uploaded/$name ]] || continue
