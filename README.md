@@ -35,4 +35,10 @@ make publish/release TAG=vX.Y.Z
 
 Both commands accept an explicit override: `OUTPUT=/canonical/empty/private/directory` for preparation, or `ARTIFACTS=/canonical/reviewed/private/directory` for publication. Explicit paths must already exist, be caller-owned and mode `0700`. The default directory must be absent or empty for preparation and present for publication. Publication verifies committed source, qualification hashes and downloaded draft assets byte-for-byte before releasing them. Preserve local artifacts until publication is confirmed; afterward they can be removed manually.
 
+Rerunning publication with the same committed source and qualified directory
+can resume a matching unpublished draft. The publisher checks its title, notes
+and existing asset bytes, uploads only missing assets, then verifies the complete
+draft and publishes it. A mismatch or an already published release stops for
+inspection; existing assets are never replaced.
+
 The build dependency advisory snapshot in `requirements/linux-idmap-build-advisories.json` records an exact-version PyPI check at its stated time; it is not a current or complete security audit.

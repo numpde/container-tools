@@ -198,9 +198,27 @@ resource_status=0
 native 'existing GitHub release inspection' 30 gh api --hostname github.com graphql \
     -f owner="${repository%/*}" -f name="${repository#*/}" -f tag="$tag" -f query="$release_query" > "$scratch/existing-release" 2> "$scratch/existing-release.stderr" || resource_status=$?
 release_observation=$(python3 -I -S -B "$root/tools/github_release.py" lookup "$resource_status" "$scratch/existing-release")
+draft_id=
 case $release_observation in
     absent) ;;
-    exists) fail 'This GitHub release already exists; draft and published assets must never be replaced.' ;;
+    exists)
+        draft_id=$(python3 -I -S -B "$root/tools/github_release.py" draft-id "$tag" "$scratch/existing-release") \
+            || fail 'This release is not an identified unpublished draft; published assets must never be replaced.'
+        native 'inspect resumable GitHub draft' 30 gh api --hostname github.com \
+            "repos/$repository/releases/$draft_id" > "$scratch/existing-draft.json"
+        python3 -I -S -B "$root/tools/github_release.py" resumable-assets "$draft_id" "$tag" \
+            "linux-idmap $version" "$scratch/release-notes.md" "$scratch/existing-draft.json" \
+            "${names[@]}" release-build.log release-test.log > "$scratch/existing-assets"
+        mkdir -- "$scratch/previously-uploaded"
+        while IFS=$'\t' read -r asset_id name; do
+            native 'acquire existing draft asset' 120 gh api --hostname github.com -H 'Accept: application/octet-stream' \
+                "repos/$repository/releases/assets/$asset_id" > "$scratch/previously-uploaded/$name"
+            qualified_file=$scratch/assets/$name
+            if [[ $name == release-build.log || $name == release-test.log ]]; then qualified_file=$scratch/$name; fi
+            cmp -- "$qualified_file" "$scratch/previously-uploaded/$name" \
+                || fail 'Existing draft bytes differ from the qualified release; no assets were uploaded or replaced.'
+        done < "$scratch/existing-assets"
+        ;;
     *) fail 'Cannot establish release absence; inspect the retained response before retrying.' ;;
 esac
 if git show-ref --verify --quiet "refs/tags/$tag"; then
@@ -214,13 +232,24 @@ require_unchanged_source
 # Use the existing gh identity for this HTTPS push only; never rewrite host
 # credential configuration or carry tokens into build/test containers.
 native 'release tag push' 120 git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push "$push_url" "$tag_object:refs/tags/$tag"
-native 'draft release creation' 120 gh release create "$tag" --repo "$repository" --verify-tag --draft --title "linux-idmap $version" \
-    --notes-file "$scratch/release-notes.md" "$scratch/assets/"* "$scratch/release-build.log" "$scratch/release-test.log"
-native 'created draft identification' 30 gh api --hostname github.com graphql \
-    -f owner="${repository%/*}" -f name="${repository#*/}" -f tag="$tag" -f query="$release_query" > "$scratch/created-draft.json"
-draft_id=$(python3 -I -S -B "$root/tools/github_release.py" draft-id "$tag" "$scratch/created-draft.json")
+if [[ -z $draft_id ]]; then
+    native 'draft release creation' 120 gh release create "$tag" --repo "$repository" --verify-tag --draft --title "linux-idmap $version" \
+        --notes-file "$scratch/release-notes.md" "$scratch/assets/"* "$scratch/release-build.log" "$scratch/release-test.log"
+    native 'created draft identification' 30 gh api --hostname github.com graphql \
+        -f owner="${repository%/*}" -f name="${repository#*/}" -f tag="$tag" -f query="$release_query" > "$scratch/created-draft.json"
+    draft_id=$(python3 -I -S -B "$root/tools/github_release.py" draft-id "$tag" "$scratch/created-draft.json")
+else
+    for name in "${names[@]}" release-build.log release-test.log; do
+        [[ ! -f $scratch/previously-uploaded/$name ]] || continue
+        qualified_file=$scratch/assets/$name
+        if [[ $name == release-build.log || $name == release-test.log ]]; then qualified_file=$scratch/$name; fi
+        native 'upload missing qualified draft asset' 120 gh api --hostname github.com --method POST \
+            -H 'Content-Type: application/octet-stream' \
+            "https://uploads.github.com/repos/$repository/releases/$draft_id/assets?name=$name" --input "$qualified_file"
+    done
+fi
 native 'uploaded draft inspection' 30 gh api --hostname github.com "repos/$repository/releases/$draft_id" > "$scratch/draft.json"
-python3 -I -S -B "$root/tools/github_release.py" assets "$draft_id" "$tag" "$scratch/draft.json" \
+python3 -I -S -B "$root/tools/github_release.py" assets "$draft_id" "$tag" "linux-idmap $version" "$scratch/release-notes.md" "$scratch/draft.json" \
     "${names[@]}" release-build.log release-test.log > "$scratch/draft.assets"
 mkdir -- "$scratch/downloaded"
 while IFS=$'\t' read -r asset_id name; do
