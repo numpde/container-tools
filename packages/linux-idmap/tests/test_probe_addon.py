@@ -6,7 +6,7 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
-from linux_idmap.probe import ProbeFailure, ResourceState, probe_identity
+from linux_idmap.probe import Bounds, ProbeFailure, ResourceState, probe_identity
 from linux_idmap._docker import DockerError
 from linux_idmap.core import IdRange
 from linux_idmap import IdMap
@@ -44,6 +44,34 @@ class OperationTests(unittest.TestCase):
         self.assertEqual(ResourceState.RETIRED, failure.retirement.state)
         self.assertIn("candidates", self.engine.events)
         self.assertEqual(1, self.engine.events.count("create"))
+
+    def test_cold_creation_and_lost_remove_reply_leave_time_for_retirement_confirmation(self):
+        self.request = replace(self.request, bounds=Bounds())
+        clock = [0.0]
+        create = self.engine.create
+        remove = self.engine.remove
+
+        def cold_create(*args, **kwargs):
+            if kwargs["timeout"] < 6:
+                raise DockerError("timeout", "cold creation exceeded the command deadline")
+            clock[0] += 6
+            return create(*args, **kwargs)
+
+        def lost_remove_reply(*args, **kwargs):
+            remove(*args, **kwargs)
+            clock[0] += kwargs["timeout"]
+            raise DockerError("timeout", "remove acknowledgement was lost", mutation_uncertain=True)
+
+        with patch("linux_idmap._probe_scope.time.monotonic", side_effect=lambda: clock[0]), \
+                patch.object(self.engine, "create", side_effect=cold_create), \
+                patch.object(self.engine, "remove", side_effect=lost_remove_reply):
+            result = probe_identity(self.request)
+
+        self.assertEqual(101000, result.uid_map.translate(1000))
+        self.assertIsNone(self.engine.container)
+        removal = self.engine.events.index("remove")
+        self.assertIn("inspect", self.engine.events[removal + 1:])
+        self.assertIn("engine-check", self.engine.events[removal + 1:])
 
     def test_empty_inventory_does_not_settle_lost_creation(self):
         self.engine.create_failure = DockerError("timeout", "Docker reply timed out", mutation_uncertain=True)

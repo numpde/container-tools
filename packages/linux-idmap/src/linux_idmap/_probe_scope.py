@@ -154,7 +154,7 @@ class OwnedProbe:
 
         try:
             bounds = self.request.bounds
-            budget = _Budget(bounds.cleanup_seconds, bounds.command_seconds)
+            budget = _Budget(bounds.cleanup_seconds, min(bounds.command_seconds, bounds.cleanup_command_seconds))
 
             if self.cid is None:
                 candidates = self.engine.candidates(self.spec.token, **budget.arguments())

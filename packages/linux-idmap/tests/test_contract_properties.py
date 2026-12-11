@@ -135,7 +135,7 @@ class IsolationEvidenceContractTests(unittest.TestCase):
     def test_bounds_reject_nonfinite_and_out_of_range_values_at_construction(self):
         for value in (False, True, None, "1", 0, -1, 3601, 10**1000,
                       float("nan"), float("inf"), float("-inf")):
-            for field in ("operation_seconds", "command_seconds", "cleanup_seconds"):
+            for field in ("operation_seconds", "command_seconds", "cleanup_seconds", "cleanup_command_seconds"):
                 with self.subTest(field=field, value=value), self.assertRaises(StepError):
                     Bounds(**{field: value})
         for value in (.001, 1, 3600):

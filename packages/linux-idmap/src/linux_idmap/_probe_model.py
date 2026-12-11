@@ -27,12 +27,14 @@ class Bounds:
     """Finite operation/command/cleanup deadlines and the probe lifetime, in seconds."""
 
     operation_seconds: float = 30
-    command_seconds: float = 5
+    command_seconds: float = 15
     cleanup_seconds: float = 15
     lifetime_seconds: int = 90
+    cleanup_command_seconds: float = 5
 
     def __post_init__(self) -> None:
-        for value in (self.operation_seconds, self.command_seconds, self.cleanup_seconds):
+        for value in (self.operation_seconds, self.command_seconds, self.cleanup_seconds,
+                      self.cleanup_command_seconds):
             if type(value) not in (int, float) or not 0 < value <= 3600:
                 raise StepError("invalid-policy", "time bounds must be finite and between zero and 3600 seconds")
         if type(self.lifetime_seconds) is not int or not 1 <= self.lifetime_seconds <= 3600:

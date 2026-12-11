@@ -82,6 +82,11 @@ verifies every configured ceiling against the inspected Docker container
 before starting it. Callers not selecting a resource policy are unchanged.
 
 `ProbeRequest` also accepts `userns_mode="default"` or `"host"`, and `bounds=Bounds(...)`.
+The default acquisition deadline is 30 seconds, allowing up to 15 seconds per
+Docker command for cold engines. Retirement retains its 15-second deadline and
+a separate 5-second command cap, leaving time to confirm removal after a lost
+acknowledgement. `cleanup_command_seconds` sets the retirement-specific cap;
+`command_seconds` remains an upper bound for commands in both phases.
 Invalid policy raises `StepError`; operation failures raise `ProbeFailure`.
 Use `failure.as_dict()` for diagnostics. For `uncertain-outcome`, reconcile the
 reported engine, token and container before retrying. Confirmed retirement alone
