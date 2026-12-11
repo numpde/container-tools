@@ -23,6 +23,7 @@ def lookup(*, command_status: str, response_path: str) -> str:
 
     try:
         document = json.loads(Path(response_path).read_text())
+    # silent-defaults: allow-exception-outcome -- Malformed observations leave existence unknown and stop publication; tests/repository/test_publish.py::test_existing_release_and_uncertain_api_result_never_push.
     except json.JSONDecodeError:
         return "unknown"
 
@@ -53,6 +54,7 @@ def release_identity(document: object, *, tag: str, commit: str) -> tuple[int, s
                 }
             }
         } if (observed_tag == tag) and (source_revision == commit):
+            # silent-defaults: allow-contract -- The admitted GraphQL boolean exhaustively selects draft or published; tests/repository/test_publish.py covers draft resumption and published-release verification.
             return (database_id(release_id), "draft" if is_draft else "published")
         case _:
             raise ValueError(f"Cannot identify the GitHub release for {tag=}, {commit=}; retain the captured response")
@@ -80,8 +82,8 @@ def assets(
     title: str,
     notes: Path,
     names: list[str],
-    complete: bool = True,
-    draft: bool = True,
+    complete: bool,
+    draft: bool,
 ) -> list[tuple[int, str]]:
     """Admit authored release metadata and its closed uploaded asset roster."""
     observed_release = release(document, release_id=release_id, tag=tag, draft=draft)
