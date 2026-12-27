@@ -2,6 +2,7 @@ name: Debian checker archives
 
 on:
   workflow_dispatch:
+  pull_request:
   schedule:
     - cron: '17 6 * * 1'
   push:
@@ -28,11 +29,13 @@ jobs:
       - run: bash tests/repository/package_sources.sh
       - uses: ./.github/actions/package-sources
       - name: Acquire in a clean checkout and verify offline
+        if: github.event_name != 'pull_request'
         run: |
           make checks/base-image/download DOCKER_CONTEXT=default
           make checks/prepare DOCKER_CONTEXT=default WHEELHOUSE="$RUNNER_TEMP/pool" NETWORK_INTERFACE=system
 
   freshness:
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
