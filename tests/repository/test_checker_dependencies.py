@@ -26,7 +26,7 @@ class CheckerDependencyTests(unittest.TestCase):
         self.capture.mkdir()
         self.package = {
             "name": "make", "version": "4.3-4.1", "file": "make_4.3-4.1_amd64.deb",
-            "url": "https://deb.debian.org/debian/pool/main/m/make-dfsg/make_4.3-4.1_amd64.deb",
+            "url": "https://snapshot.debian.org/archive/debian/20261227T000000Z/pool/main/m/make-dfsg/make_4.3-4.1_amd64.deb",
             "size": 4, "sha256": hashlib.sha256(b"make").hexdigest(),
         }
         self.artifact = self.pool / self.package["file"]
@@ -39,7 +39,8 @@ class CheckerDependencyTests(unittest.TestCase):
         self.manifest.write_text('{"platform":"linux/amd64","platform":"linux/amd64","packages":[]}')
         with self.assertRaisesRegex(ValueError, "duplicate JSON field"):
             dependencies.declaration(self.manifest)
-        for changes in ({"name": "ruff"}, {"file": "../make.deb"}, {"size": True}, {"url": "https://other.invalid/make.deb"}):
+        mutable = f"https://deb.debian.org/debian/pool/main/m/make-dfsg/{self.package['file']}"
+        for changes in ({"name": "ruff"}, {"file": "../make.deb"}, {"size": True}, {"url": mutable}, {"url": "https://other.invalid/make.deb"}):
             with self.subTest(changes=changes):
                 package = self.package | changes
                 self.manifest.write_text(json.dumps({"platform": "linux/amd64", "packages": [package]}))

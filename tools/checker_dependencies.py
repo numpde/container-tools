@@ -52,8 +52,11 @@ def declaration(path):
     if package["name"] != "make" or re.fullmatch(r"[A-Za-z0-9.+:~_-]+", package["version"]) is None:
         raise ValueError("Cannot admit checker dependency: expected a GNU Make version.")
     filename = f"make_{package['version'].split(':', 1)[-1]}_amd64.deb"
-    if package["file"] != filename or package["url"] != f"https://deb.debian.org/debian/pool/main/m/make-dfsg/{filename}":
-        raise ValueError("Cannot admit checker dependency: URL must name the declared Debian Make artifact.")
+    if package["file"] != filename or not re.fullmatch(
+        r"https://snapshot\.debian\.org/archive/debian/[0-9]{8}T[0-9]{6}Z/pool/main/m/make-dfsg/" + re.escape(filename),
+        package["url"],
+    ):
+        raise ValueError("The checker needs the declared GNU Make archive from a dated Debian snapshot.")
     if not (type(package["size"]) is int and 0 < package["size"] and re.fullmatch(r"[0-9a-f]{64}", package["sha256"]) is not None):
         raise ValueError("Cannot admit checker dependency: expected a positive byte count and SHA-256.")
     return packages
@@ -131,7 +134,12 @@ def download(packages, pool):
         print(f"Downloading {package['file']} into the shared wheelhouse.", flush=True)
         opener = urllib.request.build_opener(HttpsRedirects())
         with tempfile.NamedTemporaryFile(prefix=".checker-download-", suffix=".part", dir=pool) as target:
-            with opener.open(package["url"], timeout=60) as response:
+            try:
+                response = opener.open(package["url"], timeout=60)
+            except OSError as error:
+                error.add_note(f"Cannot acquire make={package['version']} from {package['url']}")
+                raise
+            with response:
                 remaining = package["size"] + 1
                 while remaining and (chunk := response.read(min(remaining, 1024 * 1024))):
                     target.write(chunk)
