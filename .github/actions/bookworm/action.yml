@@ -1,0 +1,16 @@
+name: Check Bookworm package updates
+description: Compare the locked Debian binaries with the current signed indexes
+inputs:
+  lock:
+    description: Path to the checker package declaration or standalone Make declaration
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        PACKAGE_LOCK: ${{ inputs.lock }}
+      run: |
+        source "$GITHUB_ACTION_PATH/../../../tools/base_image.sh"
+        docker pull "$base_image"
+        bash "$GITHUB_ACTION_PATH/check.sh" "$base_image" "$PACKAGE_LOCK"

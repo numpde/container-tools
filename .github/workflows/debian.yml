@@ -1,0 +1,40 @@
+name: Debian checker archives
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 6 * * 1'
+  push:
+    paths:
+      - .github/workflows/debian.yml
+      - requirements/checker-dependencies.json
+      - .github/actions/bookworm/**
+      - tools/base_image.sh
+      - tools/checker_dependencies.py
+
+permissions:
+  contents: read
+
+jobs:
+  recovery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Acquire in a clean checkout and verify offline
+        run: |
+          make checks/base-image/download DOCKER_CONTEXT=default
+          make checks/prepare DOCKER_CONTEXT=default WHEELHOUSE="$RUNNER_TEMP/pool" NETWORK_INTERFACE=system
+
+  freshness:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/bookworm
+        with:
+          lock: requirements/checker-dependencies.json

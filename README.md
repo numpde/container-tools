@@ -16,6 +16,12 @@ make tests DOCKER_CONTEXT=generic
 
 `system` uses the selected engine’s network for dependency acquisition. Rootless engines may use a separate network namespace, so host routing and interface availability depend on the engine configuration. Preparation verifies pinned inputs and builds offline. Normal checks run offline with read-only source mounts. Run `make help` for the available commands.
 
+The Debian checker workflow runs after dependency changes and on Mondays.
+One job prepares the checker from an empty pool. Another compares locked
+Bookworm binaries with signed current indexes, including their SHA-256
+digests. A difference needs review. The workflow never edits the lock.
+The Bookworm action also accepts a single Make package declaration.
+
 ## Release
 
 Commit the package version and exactly one authored note matching the selected tag, `notes/*_release_vX.Y.Z.md`. The tag's version must match the package version. Older release notes may remain; the checkout must be clean.
