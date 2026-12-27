@@ -9,6 +9,8 @@ on:
       - .github/workflows/debian.yml
       - requirements/checker-dependencies.json
       - .github/actions/bookworm/**
+      - .github/actions/package-sources/**
+      - tests/repository/package_sources.sh
       - tools/base_image.sh
       - tools/checker_dependencies.py
 
@@ -23,6 +25,8 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
+      - run: bash tests/repository/package_sources.sh
+      - uses: ./.github/actions/package-sources
       - name: Acquire in a clean checkout and verify offline
         run: |
           make checks/base-image/download DOCKER_CONTEXT=default

@@ -22,6 +22,12 @@ Bookworm binaries with signed current indexes, including their SHA-256
 digests. A difference needs review. The workflow never edits the lock.
 The Bookworm action also accepts a single Make package declaration.
 
+Run `bash /path/to/container-tools/.github/actions/package-sources/check.sh`
+from a consumer checkout to check tracked files offline. It flags literal
+direct APK and Debian archive URLs and Debian mirror pool prefixes. Dated
+snapshots, the API’s retained APK lock, historical advisories, tests and
+documentation are exempt. Computed URLs still need acquisition tests.
+
 ## Release
 
 Commit the package version and exactly one authored note matching the selected tag, `notes/*_release_vX.Y.Z.md`. The tag's version must match the package version. Older release notes may remain; the checkout must be clean.

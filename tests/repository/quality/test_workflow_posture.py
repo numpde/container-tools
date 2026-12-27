@@ -24,6 +24,7 @@ WORKFLOW_ROOT = REPOSITORY_ROOT / ".github" / "workflows"
 # These existing test workflows were reviewed for pinned actions and read-only
 # permissions. Adding a workflow still requires an explicit inventory review.
 REVIEWED_WORKFLOWS: tuple[str, ...] = (
+    "debian.yml",
     "linux-idmap.yml",
     "make-entrypoint-checks.yml",
     "release-artifacts-checks.yml",

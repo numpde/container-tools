@@ -1,0 +1,7 @@
+name: Check package sources
+description: Detect direct Debian and Alpine downloads outside retained archives
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: bash "$GITHUB_ACTION_PATH/check.sh"
