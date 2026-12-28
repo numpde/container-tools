@@ -30,15 +30,11 @@ else
 fi
 source "$root/tools/checker_operation.sh"
 checker_begin
-worker_uid=$uid worker_gid=$gid
-if [[ $action != check ]]; then
-    checker_host_identity "$base_image" python3 "$uid" "$gid" || {
-        printf '%s\n' 'Cannot map the wheelhouse owner into the selected engine.' >&2; exit 2;
-    }
-    worker_uid=$checker_host_uid worker_gid=$checker_host_gid
-fi
+checker_host_identity "$base_image" python3 "$uid" "$gid" || {
+    printf '%s\n' 'Cannot map the wheelhouse owner into the selected engine.' >&2; exit 2;
+}
 
-worker=(--pull never --read-only --user "$worker_uid:$worker_gid" --cap-drop ALL --security-opt no-new-privileges:true
+worker=(--pull never --read-only --user "$checker_host_uid:$checker_host_gid" --cap-drop ALL --security-opt no-new-privileges:true
     --cpus 2 --memory 512m --memory-swap 512m --pids-limit 64
     --tmpfs /tmp:rw,nosuid,nodev,noexec,size=64m --workdir /workspace
     --env CONTAINER_TOOLS_IN_CONTAINER=1 --env PYTHONDONTWRITEBYTECODE=1 --env PYTHONPATH=/workspace
@@ -50,7 +46,7 @@ if [[ $action == download || $action == prepare ]]; then
     # The transport owns both networked containers and their cleanup. Do not
     # put it beneath a signal-forwarding process-group killer.
     source "$root/tools/inference_native.sh"
-    if controller_native 'checker acquisition' untimed stdio bash "$root/tools/docker.sh" run --proxy-user "$worker_uid:$worker_gid" \
+    if controller_native 'checker acquisition' untimed stdio bash "$root/tools/docker.sh" run --proxy-user "$checker_host_uid:$checker_host_gid" \
         "${worker[@]}" --mount "type=bind,src=$wheelhouse_directory,dst=/wheelhouse" \
         --entrypoint python3 "$base_image" -B -m tools.checker_dependencies download \
         --declaration /workspace/requirements/checker-dependencies.json --directory /wheelhouse; then :; else

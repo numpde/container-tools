@@ -66,12 +66,14 @@ checker_host_identity() { checker_host_uid=0; checker_host_gid=0; }
 
     def test_offline_check_ignores_network_selector_and_grants_cache_read_only(self):
         (self.root / "tools/checker_operation.sh").write_text('''checker_begin() { operation_directory=$root/probe; }
+checker_host_identity() { checker_host_uid=0; checker_host_gid=0; }
 checker_run() { printf '%s\\0' "$@" > "$PROVISION_ARGUMENTS"; }
 ''')
         result = self.invoke_make("checks/dependencies/check", wheelhouse=".", interface="missing-interface")
         self.assertEqual(0, result.returncode, msg=result.stderr)
         arguments = self.record.read_bytes().decode().split("\0")[:-1]
         self.assertEqual(["60", "--network", "none"], arguments[:3])
+        self.assertEqual("0:0", arguments[arguments.index("--user") + 1])
         self.assertIn(f"type=bind,src={self.root},dst=/wheelhouse,readonly", arguments)
 
     def test_explicit_empty_and_environment_only_selectors_do_not_authorize_acquisition(self):
@@ -113,9 +115,11 @@ if fingerprint=$(checker_fingerprint); then exit 99; else exit "$?"; fi
     operation_diagnostic=
     mkdir "$operation_directory"
 }
+checker_host_identity() { checker_host_uid=0; checker_host_gid=0; }
 checker_run() { touch "$root/dispatched"; }
 ''')
         result = self.shell('''root=$1
+export CONTAINER_TOOLS_SELECTED_DOCKER_ENDPOINT=unix:///tmp/selected-default.sock
 export WHEELHOUSE_INPUT=$root WHEELHOUSE_INPUT_ORIGIN='command line'
 cp() {
     if [[ $* == *tools/base_image.sh* ]]; then printf '\\n# changed during copy\\n' >> tools/base_image.sh; fi
@@ -125,6 +129,7 @@ export -f cp
 bash "$root/tools/checker.sh" build
 ''')
         self.assertEqual(2, result.returncode, msg=result.stderr)
+        self.assertIn("# changed during copy", (self.root / "tools/base_image.sh").read_text())
         self.assertFalse((self.root / "dispatched").exists())
 
     def test_image_admission_requires_matching_exact_metadata_and_preserves_cancellation(self):
