@@ -13,4 +13,4 @@ runs:
       run: |
         source "$GITHUB_ACTION_PATH/../../../tools/base_image.sh"
         docker pull "$base_image"
-        bash "$GITHUB_ACTION_PATH/check.sh" "$base_image" "$PACKAGE_LOCK"
+        bash "$GITHUB_ACTION_PATH/../../../tools/check_bookworm.sh" default "$PACKAGE_LOCK"

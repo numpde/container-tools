@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-check=$(realpath .github/actions/package-sources/check.sh)
+check=$(realpath tools/check_package_sources.sh)
 repo=$(mktemp -d)
 trap 'rm -rf -- "$repo"' EXIT
 cd "$repo"

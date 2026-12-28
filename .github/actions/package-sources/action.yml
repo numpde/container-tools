@@ -4,4 +4,4 @@ runs:
   using: composite
   steps:
     - shell: bash
-      run: bash "$GITHUB_ACTION_PATH/check.sh"
+      run: bash "$GITHUB_ACTION_PATH/../../../tools/check_package_sources.sh"

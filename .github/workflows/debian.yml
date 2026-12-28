@@ -13,6 +13,8 @@ on:
       - .github/actions/package-sources/**
       - tests/repository/package_sources.sh
       - tools/base_image.sh
+      - tools/check_bookworm.sh
+      - tools/check_package_sources.sh
       - tools/checker_dependencies.py
 
 permissions:

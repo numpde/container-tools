@@ -6,7 +6,7 @@ archive='[^[:space:]"<>\x27]+\.(deb|apk)\b'
 mirror='[^/[:space:]"<>\x27]+/debian(-security)?/pool/'
 
 # The advisory catalogue records history. The API retains its APK lock and
-# archives together and uses the original URLs only to populate a release.
+# archives together and uses the original URLs only to populate the store.
 cd "$(git rev-parse --show-toplevel)"
 if git grep -niIoP --no-color -e "(?!$snapshot)https?://(?=$archive|$mirror)" -- . \
     ':!tests/**' ':!repository_checks/**' ':!docs/**' ':!notes/**' ':!*.md' \

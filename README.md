@@ -16,17 +16,26 @@ make tests DOCKER_CONTEXT=generic
 
 `system` uses the selected engine’s network for dependency acquisition. Rootless engines may use a separate network namespace, so host routing and interface availability depend on the engine configuration. Preparation verifies pinned inputs and builds offline. Normal checks run offline with read-only source mounts. Run `make help` for the available commands.
 
-The Debian checker workflow runs after dependency changes and on Mondays.
-One job prepares the checker from an empty pool. Another compares locked
-Bookworm binaries with signed current indexes, including their SHA-256
-digests. A difference needs review. The workflow never edits the lock.
-The Bookworm action also accepts a single Make package declaration.
+## Checking package sources and updates locally
 
-Run `bash /path/to/container-tools/.github/actions/package-sources/check.sh`
-from a consumer checkout to check tracked files offline. It flags literal
+From a consumer checkout, use the same pinned base prepared above. Supply
+the consumer’s package lock or its single Make package declaration.
+
+```sh
+bash /path/to/container-tools/tools/check_package_sources.sh
+bash /path/to/container-tools/tools/check_bookworm.sh generic requirements/checker-dependencies.json
+```
+
+The first command checks tracked files offline. It flags literal
 direct APK and Debian archive URLs and Debian mirror pool prefixes. Dated
 snapshots, the API’s retained APK lock, historical advisories, tests and
 documentation are exempt. Computed URLs still need acquisition tests.
+
+The second compares locked binary versions and SHA-256 digests against
+current signed Bookworm indexes without modifying the lock. It needs
+Docker, jq and network access. A difference needs review. Check recovery
+independently by running the consumer’s acquisition in a clean checkout
+with an empty pool, then its offline verification.
 
 ## Release
 
