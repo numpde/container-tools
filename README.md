@@ -16,6 +16,11 @@ make tests DOCKER_CONTEXT=generic
 
 `system` uses the selected engine’s network for dependency acquisition. Rootless engines may use a separate network namespace, so host routing and interface availability depend on the engine configuration. Preparation verifies pinned inputs and builds offline. Normal checks run offline with read-only source mounts. Run `make help` for the available commands.
 
+To check the cached GNU Make archive offline, run
+`make checks/dependencies/check DOCKER_CONTEXT=generic WHEELHOUSE=/path/to/wheelhouse`.
+If its size or SHA-256 differs, repeat `checks/prepare` with an empty
+`WHEELHOUSE` directory. This leaves the conflicting file available for inspection.
+
 ## Checking package sources and updates locally
 
 From a consumer checkout, use the same pinned base prepared above. Supply

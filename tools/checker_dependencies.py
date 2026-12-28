@@ -12,10 +12,10 @@ require_container()
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import re
-import shutil
 import subprocess
 import tempfile
 import urllib.request
@@ -62,22 +62,37 @@ def declaration(path):
     return packages
 
 
+def archive_chunks(package, stream):
+    """Read one extra byte to detect growth without copying an unbounded source."""
+    expected_archive_size = package["size"]
+    observed_archive_size = 0
+    while chunk := stream.read(min(expected_archive_size - observed_archive_size + 1, 1024 * 1024)):
+        observed_archive_size += len(chunk)
+        if not (observed_archive_size <= expected_archive_size):
+            raise ValueError(f"Cannot admit {package['file']}: archive exceeds declared size of {expected_archive_size} bytes.")
+        yield chunk
+    if not (observed_archive_size == expected_archive_size):
+        raise ValueError(f"Cannot admit {package['file']}: {observed_archive_size=} should match {expected_archive_size=}.")
+
+
 def verify(package, path):
     checksum = hashlib.sha256()
-    count = 0
     with regular_file(path) as stream:
-        while chunk := stream.read(1024 * 1024):
-            count += len(chunk)
-            if not count <= package["size"]:
-                raise ValueError(f"Cannot admit {path}: exceeds declared size {package['size']}.")
+        for chunk in archive_chunks(package, stream):
             checksum.update(chunk)
-    if count != package["size"] or checksum.hexdigest() != package["sha256"]:
-        raise ValueError(f"Cannot admit {path}: size or SHA-256 differs from the dependency declaration.")
+    observed_sha256 = checksum.hexdigest()
+    expected_sha256 = package["sha256"]
+    if not (observed_sha256 == expected_sha256):
+        raise ValueError(f"Cannot admit {path}: {observed_sha256=} differs from {expected_sha256=}.")
+
+
+def require_pool(pool):
+    if pool.is_symlink() or not pool.is_dir():
+        raise ValueError(f"Cannot use checker cache {pool}: expected a directory without a symlink.")
 
 
 def check(packages, pool):
-    if pool.is_symlink() or not pool.is_dir():
-        raise ValueError(f"Cannot use checker cache {pool}: expected a directory without a symlink.")
+    require_pool(pool)
     for package in packages:
         verify(package, pool / package["file"])
 
@@ -86,15 +101,12 @@ def capture(packages, pool, destination):
     """Hash copied bytes, so cache replacement cannot rebind build inputs."""
     if destination.is_symlink() or not destination.is_dir() or any(destination.iterdir()):
         raise ValueError("Cannot capture checker dependencies: destination must be a private empty directory.")
-    check(packages, pool)
+    require_pool(pool)
     for package in packages:
         copied = destination / package["file"]
         with regular_file(pool / package["file"]) as source, copied.open("xb") as target:
-            # Read at most the declared size plus one byte, even if a peer grows the source.
-            remaining = package["size"] + 1
-            while remaining and (chunk := source.read(min(remaining, 1024 * 1024))):
+            for chunk in archive_chunks(package, source):
                 target.write(chunk)
-                remaining -= len(chunk)
             target.flush()
             os.fchmod(target.fileno(), 0o644)
             os.fsync(target.fileno())
@@ -124,8 +136,7 @@ class HttpsRedirects(urllib.request.HTTPRedirectHandler):
 
 def download(packages, pool):
     require_download_proxy()
-    if pool.is_symlink() or not pool.is_dir():
-        raise ValueError(f"Cannot download checker dependencies: shared cache directory is missing: {pool}.")
+    require_pool(pool)
     for package in packages:
         destination = pool / package["file"]
         if destination.exists() or destination.is_symlink():
@@ -133,22 +144,18 @@ def download(packages, pool):
             continue
         print(f"Downloading {package['file']} into the shared wheelhouse.", flush=True)
         opener = urllib.request.build_opener(HttpsRedirects())
-        with tempfile.NamedTemporaryFile(prefix=".checker-download-", suffix=".part", dir=pool) as target:
-            try:
-                response = opener.open(package["url"], timeout=60)
-            except OSError as error:
-                error.add_note(f"Cannot acquire make={package['version']} from {package['url']}")
-                raise
-            with response:
-                remaining = package["size"] + 1
-                while remaining and (chunk := response.read(min(remaining, 1024 * 1024))):
-                    target.write(chunk)
-                    remaining -= len(chunk)
-            target.flush()
-            os.fchmod(target.fileno(), 0o644)
-            os.fsync(target.fileno())
-            publish(package, Path(target.name), destination)
-        fsync_directory(pool)
+        try:
+            with tempfile.NamedTemporaryFile(prefix=".checker-download-", suffix=".part", dir=pool) as target:
+                with opener.open(package["url"], timeout=60) as response:
+                    for chunk in archive_chunks(package, response):
+                        target.write(chunk)
+                target.flush()
+                publish(package, Path(target.name), destination)
+            # Persist the temporary name's removal after publication.
+            fsync_directory(pool)
+        except (OSError, http.client.HTTPException, ValueError) as error:
+            error.add_note(f"Acquiring {package['name']}={package['version']} from {package['url']} into {pool}")
+            raise
 
 
 def install(packages, directory):
@@ -159,8 +166,8 @@ def install(packages, directory):
             ["dpkg-query", "--show", "--showformat=${Version}", package["name"]],
             check=True, capture_output=True, text=True,
         ).stdout
-        if observed != package["version"]:
-            raise ValueError(f"Cannot admit checker image: installed {package['name']} version differs from declaration.")
+        if not (observed == package["version"]):
+            raise ValueError(f"Cannot admit checker image: installed {package['name']} version {observed!r} differs from {package['version']!r}.")
 
 
 def main():

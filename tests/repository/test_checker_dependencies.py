@@ -5,6 +5,7 @@ from tools.container_guard import require_container
 require_container()
 
 import hashlib
+import http.client
 import json
 import os
 import tempfile
@@ -57,16 +58,32 @@ class CheckerDependencyTests(unittest.TestCase):
         self.artifact.write_bytes(b"late")
         self.assertEqual(b"make", (self.capture / self.package["file"]).read_bytes())
 
-    def test_capture_rejects_bytes_changed_after_selection(self):
-        original = dependencies.check
+    def test_capture_rejects_same_size_corruption_with_both_digests(self):
+        self.artifact.write_bytes(b"late")
+        with self.assertRaises(ValueError) as failure:
+            dependencies.capture([self.package], self.pool, self.capture)
+        self.assertIn(hashlib.sha256(b"late").hexdigest(), str(failure.exception))
+        self.assertIn(self.package["sha256"], str(failure.exception))
 
-        def change_after_check(packages, pool):
-            original(packages, pool)
-            self.artifact.write_bytes(b"late")
+    def test_short_archive_reports_observed_and_declared_sizes(self):
+        self.artifact.write_bytes(b"ma")
+        with self.assertRaises(ValueError) as failure:
+            dependencies.check([self.package], self.pool)
+        self.assertIn(self.package["file"], str(failure.exception))
+        self.assertIn("observed_archive_size=2", str(failure.exception))
+        self.assertIn("expected_archive_size=4", str(failure.exception))
 
-        with patch.object(dependencies, "check", side_effect=change_after_check):
-            with self.assertRaisesRegex(ValueError, "differs"):
-                dependencies.capture([self.package], self.pool, self.capture)
+    def test_interrupted_response_keeps_cause_and_source_without_publishing(self):
+        self.artifact.unlink()
+        interrupted = http.client.IncompleteRead(b"m", 1)
+        with patch.object(dependencies, "require_download_proxy"), patch("urllib.request.build_opener") as opener:
+            response = opener.return_value.open.return_value.__enter__.return_value
+            response.read.side_effect = [b"ma", interrupted]
+            with self.assertRaises(http.client.IncompleteRead) as failure:
+                dependencies.download([self.package], self.pool)
+        self.assertIs(interrupted, failure.exception)
+        self.assertIn(self.package["url"], "\n".join(interrupted.__notes__))
+        self.assertEqual([], list(self.pool.iterdir()))
 
     def test_artifact_symlinks_and_oversized_bytes_are_rejected(self):
         linked = self.pool / "linked"
