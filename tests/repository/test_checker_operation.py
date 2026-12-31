@@ -27,27 +27,51 @@ printf '%s\\n' "$1" >> "$PROBE_CALLS"
 identifier=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 case "$1" in
     create)
+        [[ $2 == --label ]]
+        printf '%s\\n' "${3#*=}" > "$PROBE_REPORT.label"
         shift
         while [[ $1 != --cidfile ]]; do shift; done
+        if [[ $2 == */container-2.cid ]]; then identifier=${identifier//a/c}; fi
         printf '%s' "$identifier" > "$2"
-        touch "$PROBE_STATE"
+        printf '%s\\n' "$2" > "$PROBE_STATE"
+        if [[ $PROBE_SCENARIO == no-create-output ]]; then exit 7; fi
         printf '%s\\n' "$identifier"
         if [[ $PROBE_SCENARIO == uncertain-create ]]; then exit 7; fi
         ;;
     start)
+        if [[ $PROBE_SCENARIO == changed-cid ]]; then
+            printf '%s' "${identifier//a/b}" > "$(cat "$PROBE_STATE")"
+        fi
         if [[ $PROBE_SCENARIO == primary-failure ]]; then exit 23; fi
         if [[ $PROBE_SCENARIO == attachment-timeout ]]; then sleep 5; fi
         ;;
+    inspect)
+        [[ $2 == --format && $3 == '{{.Id}} {{index .Config.Labels "org.container-tools.operation"}}' ]]
+        if [[ $PROBE_SCENARIO == missing-id ]]; then exit 0; fi
+        label=$(cat "$PROBE_REPORT.label")
+        if [[ $PROBE_SCENARIO == wrong-label ]]; then label=another-operation; fi
+        if [[ $PROBE_SCENARIO == malformed-owner ]]; then printf '%s %s\\0\\n' "$identifier" "$label"; exit; fi
+        for admitted in "${@:4}"; do printf '%s %s\\n' "$admitted" "$label"; done
+        ;;
     ps)
-        if [[ $PROBE_SCENARIO == enumeration-failure ]]; then exit 19; fi
+        if [[ $PROBE_SCENARIO == omitted-* ]]; then
+            if [[ $6 == label=* ]]; then exit 0; fi
+            [[ $6 == "id=$identifier" ]]
+        fi
+        if [[ $PROBE_SCENARIO == foreign-id ]]; then printf '%s\\n' "${identifier//a/b}"; fi
+        if [[ $PROBE_SCENARIO == enumeration-failure ]]; then echo private-cause >&2; exit 19; fi
         if [[ $PROBE_SCENARIO == malformed-list ]]; then printf '%s\\0\\n' "$identifier"; exit; fi
         if [[ -e $PROBE_STATE ]]; then printf '%s\\n' "$identifier"; fi
         ;;
     rm)
+        printf '%s\\n' "${@:4}" >> "$PROBE_REPORT.removed"
         touch "$PROBE_CLEANUP_READY"
         if [[ $PROBE_SCENARIO == repeated-signals ]]; then sleep 1; fi
         case "$PROBE_SCENARIO" in
             residue|primary-failure) exit 0 ;;
+            omitted-failure) exit 9 ;;
+            omitted-success) exit 0 ;;
+            lost-remove-reply) rm -- "$PROBE_STATE"; echo private-cause >&2; exit 9 ;;
             *) rm -- "$PROBE_STATE" ;;
         esac
         ;;
@@ -78,6 +102,7 @@ if [[ $PROBE_SCENARIO == unknown-retirement ]]; then
 fi
 budget=10
 if [[ $PROBE_SCENARIO == attachment-timeout ]]; then budget=1; fi
+if [[ $PROBE_SCENARIO == two-grants ]]; then checker_run "$budget" inert-image; fi
 if checker_run "$budget" inert-image; then exit 0; else exit "$?"; fi
 '''
         return ["bash", "-c", script, "bash", str(ROOT)], self.environment | {"PROBE_SCENARIO": scenario}
@@ -90,33 +115,102 @@ if checker_run "$budget" inert-image; then exit 0; else exit "$?"; fi
         return paths
 
     def run_probe(self, scenario):
+        (self.directory / "report.removed").unlink(missing_ok=True)
+
         command, environment = self.invocation(scenario)
         return subprocess.run(command, env=environment, capture_output=True, text=True, timeout=15, check=False)
 
     def test_success_removes_owned_containers_before_temporary_inputs(self):
         result = self.run_probe("success")
         self.assertEqual(0, result.returncode, msg=result.stderr)
-        self.assertEqual(["create", "start", "ps", "rm", "ps"], (self.directory / "calls").read_text().splitlines())
+        self.assertEqual(["create", "start", "inspect", "rm", "ps", "ps"], (self.directory / "calls").read_text().splitlines())
         self.assertTrue(all(not path.exists() for path in self.owned_paths()))
 
-    def test_false_success_removal_and_failed_enumeration_retain_inputs(self):
-        for scenario in ("residue", "enumeration-failure", "malformed-list"):
+    def test_residue_after_successful_removal_retains_inputs(self) -> None:
+        for scenario in ("residue", "malformed-list"):
             with self.subTest(scenario=scenario):
                 result = self.run_probe(scenario)
                 self.assertEqual(2, result.returncode, msg=result.stderr)
                 self.assertTrue(all(path.is_dir() for path in self.owned_paths()))
                 self.assertIn("Retained operation", result.stderr)
 
+    def test_failed_inventory_keeps_the_private_cause_after_removal(self) -> None:
+        checker_run = self.run_probe("enumeration-failure")
+        (operation_directory, client_directory) = self.owned_paths()
+
+        self.assertEqual(2, checker_run.returncode, msg=checker_run.stderr)
+        self.assertIn("status 19", checker_run.stderr)
+        self.assertNotIn("private-cause", checker_run.stderr)
+        self.assertEqual("private-cause\n", (operation_directory / "residue.stderr").read_text())
+        self.assertTrue(client_directory.is_dir())
+
+    def test_an_extra_label_match_does_not_authorize_another_container(self) -> None:
+        checker_run = self.run_probe("foreign-id")
+
+        self.assertEqual(2, checker_run.returncode, msg=checker_run.stderr)
+        self.assertTrue(all(owned_directory.is_dir() for owned_directory in self.owned_paths()))
+        self.assertEqual(["a" * 64], (self.directory / "report.removed").read_text().splitlines())
+
+    def test_removal_requires_the_original_receipt_and_exact_owner(self) -> None:
+        for ownership_fault in ("missing-id", "changed-cid", "wrong-label", "malformed-owner"):
+            with self.subTest(ownership_fault=ownership_fault):
+                checker_run = self.run_probe(ownership_fault)
+
+                self.assertEqual(2, checker_run.returncode, msg=checker_run.stderr)
+                self.assertTrue(all(owned_directory.is_dir() for owned_directory in self.owned_paths()))
+                self.assertFalse((self.directory / "report.removed").exists())
+
+    def test_two_independent_containers_are_checked_and_retired_together(self) -> None:
+        checker_run = self.run_probe("two-grants")
+
+        self.assertEqual(0, checker_run.returncode, msg=checker_run.stderr)
+        self.assertEqual(["a" * 64, "c" * 64], (self.directory / "report.removed").read_text().splitlines())
+
+        self.assertEqual(
+            ["create", "start", "create", "start", "inspect", "rm", "ps", "ps"],
+            (self.directory / "calls").read_text().splitlines(),
+        )
+
+        self.assertTrue(all(not owned_directory.exists() for owned_directory in self.owned_paths()))
+
+    def test_lost_remove_reply_keeps_failure_and_releases_confirmed_inputs(self) -> None:
+        checker_run = self.run_probe("lost-remove-reply")
+
+        self.assertEqual(2, checker_run.returncode, msg=checker_run.stderr)
+        self.assertIn("status 9", checker_run.stderr)
+        self.assertIn("absence confirmed", checker_run.stderr)
+        self.assertNotIn("private-cause", checker_run.stderr)
+        self.assertEqual(["create", "start", "inspect", "rm", "ps", "ps"], (self.directory / "calls").read_text().splitlines())
+        self.assertTrue(all(not owned_directory.exists() for owned_directory in self.owned_paths()))
+
+    def test_missing_label_match_cannot_hide_a_surviving_container(self) -> None:
+        for removal_reply in ("omitted-success", "omitted-failure"):
+            with self.subTest(removal_reply=removal_reply):
+                checker_run = self.run_probe(removal_reply)
+
+                self.assertEqual(2, checker_run.returncode, msg=checker_run.stderr)
+                self.assertIn("by-id", checker_run.stderr)
+                self.assertTrue(all(owned_directory.is_dir() for owned_directory in self.owned_paths()))
+                self.assertEqual(["a" * 64], (self.directory / "report.removed").read_text().splitlines())
+
     def test_primary_failure_survives_cleanup_failure(self):
         result = self.run_probe("primary-failure")
         self.assertEqual(23, result.returncode, msg=result.stderr)
         self.assertTrue(all(path.is_dir() for path in self.owned_paths()))
 
-    def test_failed_create_is_never_started_and_retains_even_after_empty_listing(self):
-        result = self.run_probe("uncertain-create")
-        self.assertEqual(7, result.returncode, msg=result.stderr)
-        self.assertNotIn("start", (self.directory / "calls").read_text().splitlines())
-        self.assertTrue(all(path.is_dir() for path in self.owned_paths()))
+    def test_failed_create_without_identity_cannot_authorize_label_cleanup(self) -> None:
+        checker_run = self.run_probe("no-create-output")
+
+        self.assertEqual(7, checker_run.returncode, msg=checker_run.stderr)
+        self.assertEqual(["create"], (self.directory / "calls").read_text().splitlines())
+        self.assertTrue(all(owned_directory.is_dir() for owned_directory in self.owned_paths()))
+
+    def test_failed_create_with_complete_identity_allows_only_cleanup(self) -> None:
+        checker_run = self.run_probe("uncertain-create")
+
+        self.assertEqual(7, checker_run.returncode, msg=checker_run.stderr)
+        self.assertEqual(["create", "inspect", "rm", "ps", "ps"], (self.directory / "calls").read_text().splitlines())
+        self.assertTrue(all(owned_directory.is_dir() for owned_directory in self.owned_paths()))
 
     def test_unknown_local_retirement_forbids_next_dispatch_and_cleanup(self):
         result = self.run_probe("unknown-retirement")

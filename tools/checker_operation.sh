@@ -13,7 +13,7 @@ checker_begin() {
     inference_retirement_confirmed=true
     create_pending=false
     retain_operation=false
-    container_sequence=0
+    checker_containers=()
     operation_container=
     operation_diagnostic=
     operation_success=
@@ -42,32 +42,46 @@ checker_call() {
 }
 
 checker_metadata() {
-    local receipt=$1
+    local receipt=$1 status=0
     shift
     checker_call 'checker metadata' 30 stdio bash -eu -c '
         receipt=$1; shift
         umask 077
         ulimit -f 4
-        exec "$@" > "$receipt"
-    ' bash "$receipt" "${engine[@]}" "$@" || return "$?"
-    [[ -f $receipt && ! -L $receipt && $(stat -c %s -- "$receipt") -lt 4096 ]]
+        exec "$@" > "$receipt" 2> "$receipt.stderr"
+    ' bash "$receipt" "${engine[@]}" "$@" || status=$?
+    if [[ $status != 0 ]] || ! operation_private_receipt "$receipt" || ! operation_private_receipt "$receipt.stderr"; then
+        retain_operation=true
+        printf -v operation_diagnostic '%sCannot confirm checker %s (status %s). Inspect %q and its .stderr if present, each capped at 4096 bytes.\n' \
+            "$operation_diagnostic" "$1" "$status" "$receipt"
+        if [[ $status == 0 ]]; then return 2; fi
+        return "$status"
+    fi
 }
 
 checker_create() {
-    local identifier receipt cid
+    local identifier receipt cid status=0 sequence=$((${#checker_containers[@]} + 1))
     operation_container=
-    container_sequence=$((container_sequence + 1))
-    receipt=$operation_directory/create-$container_sequence
-    cid=$operation_directory/container-$container_sequence.cid
+    receipt=$operation_directory/create-$sequence
+    cid=$operation_directory/container-$sequence.cid
     create_pending=true
-    checker_metadata "$receipt" create --label "$operation_label" --cidfile "$cid" "$@" || return "$?"
-    if ! IFS= read -r identifier < "$receipt"; then return 2; fi
-    if [[ ! $identifier =~ ^[0-9a-f]{64}$ || ! -f $cid || -L $cid ]] \
-        || ! cmp -s "$receipt" <(printf '%s\n' "$identifier") \
-        || ! { cmp -s "$cid" <(printf '%s' "$identifier") || cmp -s "$cid" <(printf '%s\n' "$identifier"); }; then
-        printf -v operation_diagnostic '%sCannot start checker container: create output and private CID receipt disagree; retained inputs at %q.\n' "$operation_diagnostic" "$operation_directory"
+    checker_metadata "$receipt" create --label "$operation_label" --cidfile "$cid" "$@" || status=$?
+    # A failed create may still have published an exact identity. That pair
+    # authorizes cleanup alone. Unjoined clients may still be writing.
+    if ! "$inference_retirement_confirmed"; then return "$status"; fi
+    if ! operation_private_receipt "$receipt" || ! IFS= read -r identifier < "$receipt" \
+        || ! operation_container_receipt "$identifier" "$cid" \
+        || ! cmp -s "$receipt" <(printf '%s\n' "$identifier"); then
+        printf -v operation_diagnostic '%sCannot confirm checker create output and private CID receipt at %q (status %s).\n' "$operation_diagnostic" "$operation_directory" "$status"
+        if [[ $status == 0 ]]; then return 2; fi
+        return "$status"
+    fi
+    if [[ " ${checker_containers[*]} " == *" $identifier "* ]]; then
+        operation_diagnostic+=$'Checker create repeated an admitted container ID.\n'
         return 2
     fi
+    checker_containers+=("$identifier")
+    if [[ $status != 0 ]]; then return "$status"; fi
     create_pending=false
     operation_container=$identifier
 }
@@ -94,43 +108,55 @@ checker_host_identity() {
     checker_host_gid=$(awk -v id="$host_gid" '$2 <= id && id < $2 + $3 {printf "%.0f\n", $1 + id - $2; found=1; exit} END {if (!found) exit 1}' "/proc/$pid/gid_map") || return 2
 }
 
-checker_teardown() {
-    # Repeated caller signals cannot interrupt this bounded retirement attempt.
-    # A failed/expired client is not proof of daemon retirement.
-    timeout --signal=TERM --kill-after=2s 30s "${engine[@]}" "$@"
+checker_require_absence() {
+    local receipt=$operation_directory/$1
+    shift
+    checker_metadata "$receipt" ps --all --quiet --no-trunc "$@" || return "$?"
+    if [[ -s $receipt ]]; then
+        printf -v operation_diagnostic '%sDocker still lists checker containers after removal. Inspect %q.\n' "$operation_diagnostic" "$receipt"
+        return 2
+    fi
+}
+
+checker_retire() {
+    local -n removal_status=$1
+    local index identifier owners=$operation_directory/owners
+    local -a expected=() id_filters=()
+    if (( ${#checker_containers[@]} == 0 )); then return 0; fi
+
+    # Check every grant before the one batch mutation. A matching label on
+    # another container can block release, but never authorizes its removal.
+    for index in "${!checker_containers[@]}"; do
+        identifier=${checker_containers[index]}
+        if ! operation_container_receipt "$identifier" "$operation_directory/container-$((index + 1)).cid"; then
+            operation_diagnostic+=$'Cannot remove checker containers: a private CID receipt no longer matches its admitted create.\n'
+            return 2
+        fi
+        expected+=("$identifier ${operation_label#*=}")
+        id_filters+=(--filter "id=$identifier")
+    done
+    checker_metadata "$owners" inspect --format '{{.Id}} {{index .Config.Labels "org.container-tools.operation"}}' \
+        "${checker_containers[@]}" || return "$?"
+    if ! cmp -s "$owners" <(printf '%s\n' "${expected[@]}"); then
+        operation_diagnostic+=$'Cannot remove checker containers: Docker did not confirm every original ID and owner label.\n'
+        return 2
+    fi
+    checker_call 'checker container removal' 30 discard "${engine[@]}" rm --force --volumes "${checker_containers[@]}" || removal_status=$?
+    "$inference_retirement_confirmed" || return 2
+    # The label can expose an extra borrower or omit an admitted ID. Check both
+    # inventories even on success. Never retry a removal after a lost reply.
+    checker_require_absence residue --filter "label=$operation_label" || return "$?"
+    checker_require_absence by-id "${id_filters[@]}" || return "$?"
+    if [[ $removal_status != 0 ]]; then
+        operation_diagnostic+=$'Checker removal returned an error, container absence confirmed.\n'
+    fi
 }
 
 checker_finish() {
-    local status=$? failed=false identifier
-    local -a identifiers=()
+    local status=$? engine_removal_status=0
     trap - EXIT
     trap '' HUP INT TERM
-    if "$inference_retirement_confirmed" && [[ -n $docker_client_directory ]]; then
-        if checker_teardown ps --all --quiet --no-trunc --filter "label=$operation_label" > "$operation_directory/containers"; then
-            mapfile -t identifiers < "$operation_directory/containers"
-            if [[ ${#identifiers[@]} != 0 ]] && ! cmp -s "$operation_directory/containers" <(printf '%s\n' "${identifiers[@]}"); then
-                failed=true
-                identifiers=()
-            fi
-            for identifier in "${identifiers[@]}"; do
-                if [[ $identifier =~ ^[0-9a-f]{64}$ ]]; then
-                    if checker_teardown rm --force --volumes "$identifier" > /dev/null; then :; else failed=true; fi
-                else
-                    failed=true
-                fi
-            done
-            if checker_teardown ps --all --quiet --no-trunc --filter "label=$operation_label" > "$operation_directory/residue"; then
-                if [[ -s $operation_directory/residue ]]; then failed=true; fi
-            else
-                failed=true
-            fi
-        else
-            failed=true
-        fi
-    else
-        failed=true
-    fi
-    if "$create_pending" || "$retain_operation" || "$failed"; then
+    if ! "$inference_retirement_confirmed" || ! checker_retire engine_removal_status || "$create_pending" || "$retain_operation"; then
         printf 'Checker cleanup could not release all inputs safely. Retained operation %q and client %q; inspect owned containers with label %q.\n' \
             "$operation_directory" "$docker_client_directory" "$operation_label" >&2
         if [[ $status == 0 ]]; then status=2; fi
@@ -139,6 +165,7 @@ checker_finish() {
             if [[ $status == 0 ]]; then status=2; fi
         fi
     fi
+    if [[ $status == 0 && $engine_removal_status != 0 ]]; then status=2; fi
     if [[ -n $operation_diagnostic ]]; then printf '%s' "$operation_diagnostic" >&2; fi
     if [[ $status == 0 && -n $operation_success ]]; then printf '%s' "$operation_success"; fi
     exit "$status"
