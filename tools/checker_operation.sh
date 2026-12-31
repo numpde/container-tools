@@ -3,7 +3,7 @@
 # Cleanup ordering follows dapp32 tools/compose_cleanup.sh at 911d45d:
 # retire owned resources, verify absence, then release mounted host inputs.
 
-source "$root/tools/docker_client.sh"
+source "$root/tools/docker_context.sh"
 source "$root/tools/inference_native.sh"
 
 checker_begin() {

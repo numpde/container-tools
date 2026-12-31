@@ -45,6 +45,7 @@ class LauncherTests(unittest.TestCase):
     def test_preview_ignores_ambient_engine_and_make_overrides(self):
         environment = os.environ | {
             "DOCKER_HOST": "tcp://unreviewed.invalid:2375",
+            "NMR_SELECTED_DOCKER_ENDPOINT": "unix:///unreviewed.sock",
             "DOCKER_CONTEXT": "default",
             "DOCKER_CONFIG": "/unreviewed",
             "COMPOSE_FILE": "unreviewed.yml",
@@ -210,6 +211,7 @@ class LauncherTests(unittest.TestCase):
             (root / "tools").mkdir()
             shutil.copyfile(ROOT / "Makefile", root / "Makefile")
             shutil.copyfile(ROOT / "tools/docker_context.sh", root / "tools/docker_context.sh")
+            shutil.copyfile(ROOT / "tools/docker_client.sh", root / "tools/docker_client.sh")
             (root / "tools/repository.sh").write_text(
                 'source tools/docker_context.sh; select_docker_context\n'
                 'printf "%s %s\\n" "$1" "$CONTAINER_TOOLS_SELECTED_DOCKER_ENDPOINT" >> "$FAKE_TEST_LOG"\n'

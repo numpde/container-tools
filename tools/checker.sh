@@ -99,7 +99,7 @@ image=
 if [[ -f $operation_directory/built-image && ! -L $operation_directory/built-image && $(stat -c %s -- "$operation_directory/built-image") -le 72 ]]; then
     if IFS= read -r -N 71 image < "$operation_directory/built-image"; then :; else image=; fi
 fi
-if [[ ! $image =~ ^sha256:[0-9a-f]{64}$ ]] \
+if ! docker_full_image_id "$image" \
     || ! { cmp -s "$operation_directory/built-image" <(printf '%s' "$image") || cmp -s "$operation_directory/built-image" <(printf '%s\n' "$image"); }; then
     operation_diagnostic+=$'Cannot admit checker build: BuildKit did not publish an immutable image ID.\n'
     exit 2

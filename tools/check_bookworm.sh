@@ -7,7 +7,7 @@ if [[ $# != 2 ]]; then
 fi
 tools=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 source "$tools/base_image.sh"
-source "$tools/docker_client.sh"
+source "$tools/docker_context.sh"
 unset CONTAINER_TOOLS_SELECTED_DOCKER_ENDPOINT
 DOCKER_CONTEXT_INPUT_ORIGIN='command line'
 DOCKER_CONTEXT_INPUT=$1

@@ -77,7 +77,7 @@ if [[ "$operation" == run ]]; then
     fi
 fi
 
-source "$repository_root/tools/docker_client.sh"
+source "$repository_root/tools/docker_context.sh"
 source "$repository_root/tools/inference_native.sh"
 docker_client_directory=
 scratch=
@@ -90,31 +90,6 @@ inference_retirement_confirmed=true
 inference_cancellation_status=0
 caller_cancellation=0
 
-container_id_matches_receipt() {
-    local identifier=$1 receipt=$2
-    # Native effects require one exact ID, never a name from create output.
-    # Startup also requires agreement with create output. During cancellation,
-    # the private receipt can precede stdout assignment and still owns cleanup.
-    # Nonempty disagreeing identities never authorize removal.
-    # https://github.com/numpde/magnet-deploy/blob/2d4ee50b0359e71900fce9289ea01f46d0f41249/scripts/selected-image-build.py#L343-L370
-    [[ "$identifier" =~ ^[0-9a-f]{64}$ && -f "$receipt" && ! -L "$receipt" ]] && {
-        # Compare bytes: shell substitution discards NULs and trailing newlines.
-        cmp -s "$receipt" <(printf '%s' "$identifier") ||
-            cmp -s "$receipt" <(printf '%s\n' "$identifier")
-    }
-}
-
-private_receipt_below_limit() {
-    # The fixed metadata wrapper caps EACH file at 4096 bytes. Reaching the cap
-    # cannot prove complete output, even if the native client exits zero.
-    local size
-    if [[ ! -f "$1" || -L "$1" ]]; then return 1; fi
-    if size=$(stat -c '%s' -- "$1" 2>/dev/null); then :; else return 1; fi
-    # Bound arithmetic to the admitted decimal width; missing or malformed
-    # metadata must not become numeric zero or overflow into an accepted size.
-    [[ "$size" =~ ^(0|[1-9][0-9]{0,3})$ && "$size" -lt 4096 ]]
-}
-
 cancellation_stdout_allows_identity() {
     local identifier=$1 output=$2
     # Cancellation can precede create stdout, but cannot erase contradictory
@@ -123,7 +98,7 @@ cancellation_stdout_allows_identity() {
     if [[ ! -e "$output" && ! -L "$output" ]]; then return 0; fi
     if [[ ! -f "$output" || -L "$output" ]]; then return 1; fi
     if cmp -s -- "$output" /dev/null; then return 0; fi
-    container_id_matches_receipt "$identifier" "$output"
+    operation_container_receipt "$identifier" "$output"
 }
 
 require_images() {
@@ -162,7 +137,7 @@ require_images() {
                 ;;
         esac
         if [[ "$inspect_status" == 0 ]]; then
-            if private_receipt_below_limit "$diagnostic"; then continue; fi
+            if operation_private_receipt "$diagnostic"; then continue; fi
             printf -v pending_diagnostic '%sCannot inspect acquisition image: its private diagnostic receipt is not a regular sub-limit file.\n' "$pending_diagnostic"
             exit 2
         fi
@@ -199,7 +174,7 @@ cleanup() {
             if [[ -z "$worker_id" && -f "$scratch/worker.cid" && ! -L "$scratch/worker.cid" ]]; then
                 candidate=
                 if IFS= read -r -N 64 candidate < "$scratch/worker.cid" \
-                    && container_id_matches_receipt "$candidate" "$scratch/worker.cid" \
+                    && operation_container_receipt "$candidate" "$scratch/worker.cid" \
                     && cancellation_stdout_allows_identity "$candidate" "$scratch/worker-create/stdout"; then
                     worker_id=$candidate
                 fi
@@ -207,14 +182,14 @@ cleanup() {
             if [[ -z "$proxy_id" && -f "$scratch/proxy.cid" && ! -L "$scratch/proxy.cid" ]]; then
                 candidate=
                 if IFS= read -r -N 64 candidate < "$scratch/proxy.cid" \
-                    && container_id_matches_receipt "$candidate" "$scratch/proxy.cid" \
+                    && operation_container_receipt "$candidate" "$scratch/proxy.cid" \
                     && cancellation_stdout_allows_identity "$candidate" "$scratch/proxy-create/stdout"; then
                     proxy_id=$candidate
                 fi
             fi
         fi
         if [[ -n "$scratch" && ( -e "$scratch/worker.cid" || -L "$scratch/worker.cid" || -n "$worker_id" ) ]]; then
-            if ! container_id_matches_receipt "$worker_id" "$scratch/worker.cid"; then
+            if ! operation_container_receipt "$worker_id" "$scratch/worker.cid"; then
                 printf -v pending_diagnostic '%sCannot confirm acquisition worker removal: its container ID was not admitted; evidence remains in %s.\n' "$pending_diagnostic" "$scratch"
                 cleanup_failed=true
             else
@@ -228,7 +203,7 @@ cleanup() {
             fi
         fi
         if "$inference_retirement_confirmed" && [[ -n "$scratch" && ( -e "$scratch/proxy.cid" || -L "$scratch/proxy.cid" || -n "$proxy_id" ) ]]; then
-            if ! container_id_matches_receipt "$proxy_id" "$scratch/proxy.cid"; then
+            if ! operation_container_receipt "$proxy_id" "$scratch/proxy.cid"; then
                 printf -v pending_diagnostic '%sCannot confirm proxy removal: its container ID was not admitted; evidence remains in %s.\n' "$pending_diagnostic" "$scratch"
                 cleanup_failed=true
             else
@@ -365,10 +340,10 @@ else
     pending_diagnostic+=$inference_diagnostic
     if ! "$inference_retirement_confirmed"; then exit "$create_status"; fi
     candidate=
-    if private_receipt_below_limit "$scratch/proxy-create/stdout" \
+    if operation_private_receipt "$scratch/proxy-create/stdout" \
         && IFS= read -r -N 64 candidate < "$scratch/proxy-create/stdout" \
-        && container_id_matches_receipt "$candidate" "$scratch/proxy-create/stdout" \
-        && container_id_matches_receipt "$candidate" "$scratch/proxy.cid"; then
+        && operation_container_receipt "$candidate" "$scratch/proxy-create/stdout" \
+        && operation_container_receipt "$candidate" "$scratch/proxy.cid"; then
         proxy_id=$candidate
     fi
     # A failed create can still have published its exact stdout/CID pair. That
@@ -379,7 +354,7 @@ else
     fi
     # Diagnostic completeness gates startup, not the independently admitted
     # stdout/CID pair's authority to remove this known container during cleanup.
-    if [[ -z "$proxy_id" ]] || ! private_receipt_below_limit "$scratch/proxy-create/stderr"; then
+    if [[ -z "$proxy_id" ]] || ! operation_private_receipt "$scratch/proxy-create/stderr"; then
         printf -v pending_diagnostic '%s%s\n' "$pending_diagnostic" 'Cannot start acquisition proxy: create must return one full lowercase container ID matching its CID file; private output receipts must be regular sub-limit files.'
         exit 2
     fi
@@ -440,7 +415,7 @@ else
                 printf -v pending_diagnostic '%sCannot start acquisition: the interface-bound proxy running state could not be verified; private receipts remain in %s/readiness.\n' "$pending_diagnostic" "$scratch"
             fi
             log_status=
-            if private_receipt_below_limit "$scratch/readiness/log-status" \
+            if operation_private_receipt "$scratch/readiness/log-status" \
                 && IFS= read -r log_status < "$scratch/readiness/log-status" \
                 && [[ "$log_status" =~ ^(0|[1-9][0-9]{0,2})$ && "$log_status" -le 255 ]] \
                 && cmp -s -- "$scratch/readiness/log-status" <(printf '%s\n' "$log_status"); then
@@ -460,7 +435,7 @@ else
     # The fixed proxy publishes one decimal port plus LF. Reject unsupported
     # types/extra bytes before a parent read outside the held metadata owner.
     proxy_port=
-    if ! private_receipt_below_limit "$scratch/ready/port" \
+    if ! operation_private_receipt "$scratch/ready/port" \
         || ! IFS= read -r proxy_port < "$scratch/ready/port" \
         || [[ ! "$proxy_port" =~ ^[1-9][0-9]{0,4}$ || "$proxy_port" -gt 65535 ]] \
         || ! cmp -s -- "$scratch/ready/port" <(printf '%s\n' "$proxy_port"); then
@@ -487,17 +462,17 @@ else
     pending_diagnostic+=$inference_diagnostic
     if ! "$inference_retirement_confirmed"; then exit "$create_status"; fi
     candidate=
-    if private_receipt_below_limit "$scratch/worker-create/stdout" \
+    if operation_private_receipt "$scratch/worker-create/stdout" \
         && IFS= read -r -N 64 candidate < "$scratch/worker-create/stdout" \
-        && container_id_matches_receipt "$candidate" "$scratch/worker-create/stdout" \
-        && container_id_matches_receipt "$candidate" "$scratch/worker.cid"; then
+        && operation_container_receipt "$candidate" "$scratch/worker-create/stdout" \
+        && operation_container_receipt "$candidate" "$scratch/worker.cid"; then
         worker_id=$candidate
     fi
     if [[ "$create_status" != 0 ]]; then
         printf -v pending_diagnostic '%sCannot start acquisition worker: its create client failed (status %s); private receipts remain in %s/worker-create.\n' "$pending_diagnostic" "$create_status" "$scratch"
         exit "$create_status"
     fi
-    if [[ -z "$worker_id" ]] || ! private_receipt_below_limit "$scratch/worker-create/stderr"; then
+    if [[ -z "$worker_id" ]] || ! operation_private_receipt "$scratch/worker-create/stderr"; then
         printf -v pending_diagnostic '%s%s\n' "$pending_diagnostic" 'Cannot start acquisition worker: create must return one full lowercase container ID matching its CID file; private output receipts must be regular sub-limit files.'
         exit 2
     fi
