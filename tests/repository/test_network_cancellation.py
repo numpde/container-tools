@@ -87,6 +87,10 @@ case "$operation" in
       while [[ ! -f "$ENGINE_STATE/removed-worker" ]]; do sleep 0.01; done
     fi
     ;;
+  ps)
+    if [[ -v FAILED_INVENTORY ]]; then echo private-cause >&2; exit 21; fi
+    if [[ -v REMOVE_STATUS || -v LIVE_AFTER_REMOVAL ]]; then printf 'd%.0s' {1..64}; printf '\n'; fi
+    ;;
   rm)
     case "${!#}" in
       $(printf 'c%.0s' {1..64})) kind=proxy ;;
@@ -95,6 +99,7 @@ case "$operation" in
     esac
     if [[ -n "${REMOVE_STATUS+x}" ]]; then exit "$REMOVE_STATUS"; fi
     : > "$ENGINE_STATE/removed-$kind"
+    if [[ -v LOST_REMOVE_REPLY && $kind == worker ]]; then echo private-cause >&2; exit 9; fi
     ;;
   *) exit 3 ;;
 esac
@@ -335,6 +340,30 @@ class ContainerIdentityTests(unittest.TestCase):
             [event for event in events if event.startswith(("start ", "rm "))],
         )
         self.assertFalse(retained)
+
+    def test_removal_requires_confirmed_absence_before_releasing_inputs(self) -> None:
+        for inventory_fault in ("LIVE_AFTER_REMOVAL", "FAILED_INVENTORY"):
+            with self.subTest(inventory_fault=inventory_fault):
+                (acquisition, docker_calls, retained_receipts) = self.operation({inventory_fault: "1"})
+
+                self.assertEqual(1, acquisition.returncode, msg=acquisition.stderr)
+                self.assertTrue(retained_receipts)
+                self.assertNotIn("private-cause", acquisition.stderr)
+                self.assertIn("Cannot confirm acquisition container absence", acquisition.stderr)
+                self.assertEqual("ps", docker_calls[-1].split()[0])
+
+    def test_lost_remove_reply_releases_only_after_empty_inventory(self) -> None:
+        for (worker_status, expected_exit_status) in (("0", 1), ("7", 7)):
+            with self.subTest(worker_status=worker_status):
+                (acquisition, docker_calls, retained_receipts) = self.operation({"WORKER_STATUS": worker_status, "LOST_REMOVE_REPLY": "1"})
+
+                self.assertEqual(expected_exit_status, acquisition.returncode, msg=acquisition.stderr)
+                self.assertFalse(retained_receipts)
+                self.assertIn("status 9", acquisition.stderr)
+                self.assertIn("absence confirmed", acquisition.stderr)
+                self.assertNotIn("private-cause", acquisition.stderr)
+                self.assertEqual(1, docker_calls.count("rm --force " + "d" * 64))
+                self.assertEqual("ps --all --quiet --no-trunc --filter id=" + "d" * 64 + " --filter id=" + "c" * 64, docker_calls[-1])
 
     def test_failed_retirement_preserves_worker_failure_and_creation_evidence(self):
         result, events, retained = self.operation({"WORKER_STATUS": "7", "REMOVE_STATUS": "9"})

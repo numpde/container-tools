@@ -84,7 +84,7 @@ scratch=
 proxy_id=
 worker_id=
 pending_diagnostic=
-retain_preflight_receipts=false
+retain_receipts=false
 inference_diagnostic=
 inference_retirement_confirmed=true
 inference_cancellation_status=0
@@ -128,7 +128,7 @@ require_images() {
             130|143)
                 # Silence is presentation policy, not permission to erase the
                 # private cause. Retention must not depend on public report text.
-                retain_preflight_receipts=true
+                retain_receipts=true
                 exit "$inspect_status"
                 ;;
             124|137)
@@ -156,9 +156,44 @@ require_images() {
     done
 }
 
+create_acquisition_container() {
+    local role=$1 receipts=$scratch/$1-create candidate create_status=0
+    local -n admitted_id=$2
+    shift 2
+    mkdir -m 700 -- "$receipts"
+    inference_native "acquisition $role creation" "$metadata_timeout" stdio bash -eu -c '
+        directory=$1; shift
+        umask 077
+        ulimit -f 4
+        exec "$@" > "$directory/stdout" 2> "$directory/stderr"
+    ' bash "$receipts" "$@" || create_status=$?
+    pending_diagnostic+=$inference_diagnostic
+    if ! "$inference_retirement_confirmed"; then return "$create_status"; fi
+    # A failed create can still grant cleanup. Only an exact pair, successful
+    # status and complete private diagnostics permit startup.
+    if operation_private_receipt "$receipts/stdout" \
+        && IFS= read -r -N 64 candidate < "$receipts/stdout" \
+        && operation_container_receipt "$candidate" "$receipts/stdout" \
+        && operation_container_receipt "$candidate" "$scratch/$role.cid"; then
+        admitted_id=$candidate
+    fi
+    if [[ $create_status != 0 ]]; then
+        printf -v pending_diagnostic '%sCannot start acquisition %s: its create client failed (status %s); private receipts remain in %s.\n' \
+            "$pending_diagnostic" "$role" "$create_status" "$receipts"
+        return "$create_status"
+    fi
+    if [[ -z $admitted_id ]] || ! operation_private_receipt "$receipts/stderr"; then
+        printf -v pending_diagnostic '%sCannot start acquisition %s: create must return one full lowercase container ID matching its CID file; private output receipts must be regular sub-limit files.\n' \
+            "$pending_diagnostic" "$role"
+        return 2
+    fi
+}
+
 cleanup() {
     local status=$? cleanup_failed=false removal_status client_status=0 scratch_status=0 cancelled=0
-    local native_cancellation=$inference_cancellation_status cleanup_cancellation=0 candidate
+    local native_cancellation=$inference_cancellation_status cleanup_cancellation=0 candidate role cid identifier
+    local -a filters=()
+    local removal_failed=false
     trap - EXIT
     trap 'cancelled=129' HUP
     trap 'cancelled=130' INT
@@ -167,60 +202,59 @@ cleanup() {
     # uncertainty is independent: retained CID receipts never establish that a
     # local group retired, and a local join never establishes container removal.
     if "$inference_retirement_confirmed"; then
-        if [[ -n "$scratch" && ( $native_cancellation != 0 || $caller_cancellation != 0 ) ]]; then
-            # A complete EOF-terminated CID can precede create stdout. Recover
-            # only after checking the raw stdout too; known disagreement must
-            # not be discarded merely because startup left its binding empty.
-            if [[ -z "$worker_id" && -f "$scratch/worker.cid" && ! -L "$scratch/worker.cid" ]]; then
-                candidate=
-                if IFS= read -r -N 64 candidate < "$scratch/worker.cid" \
-                    && operation_container_receipt "$candidate" "$scratch/worker.cid" \
-                    && cancellation_stdout_allows_identity "$candidate" "$scratch/worker-create/stdout"; then
-                    worker_id=$candidate
-                fi
+        if [[ -n $pending_diagnostic ]]; then retain_receipts=true; fi
+        # Both clients run on the host network. Close the proxy even if the
+        # worker could not be removed, provided its native client has retired.
+        for role in worker proxy; do
+            if ! "$inference_retirement_confirmed" || [[ -z $scratch ]]; then break; fi
+            cid=$scratch/$role.cid
+            if [[ $role == worker ]]; then identifier=$worker_id; else identifier=$proxy_id; fi
+            if [[ -z $identifier && ! -e $cid && ! -L $cid ]]; then continue; fi
+            # A cancelled create can publish a CID before stdout. Contradictory
+            # bytes still forbid removal.
+            if [[ -z $identifier && -f $cid && ! -L $cid && ( $native_cancellation != 0 || $caller_cancellation != 0 ) ]] \
+                && IFS= read -r -N 64 candidate < "$cid" \
+                && operation_container_receipt "$candidate" "$cid" \
+                && cancellation_stdout_allows_identity "$candidate" "$scratch/$role-create/stdout"; then
+                identifier=$candidate
             fi
-            if [[ -z "$proxy_id" && -f "$scratch/proxy.cid" && ! -L "$scratch/proxy.cid" ]]; then
-                candidate=
-                if IFS= read -r -N 64 candidate < "$scratch/proxy.cid" \
-                    && operation_container_receipt "$candidate" "$scratch/proxy.cid" \
-                    && cancellation_stdout_allows_identity "$candidate" "$scratch/proxy-create/stdout"; then
-                    proxy_id=$candidate
-                fi
-            fi
-        fi
-        if [[ -n "$scratch" && ( -e "$scratch/worker.cid" || -L "$scratch/worker.cid" || -n "$worker_id" ) ]]; then
-            if ! operation_container_receipt "$worker_id" "$scratch/worker.cid"; then
-                printf -v pending_diagnostic '%sCannot confirm acquisition worker removal: its container ID was not admitted; evidence remains in %s.\n' "$pending_diagnostic" "$scratch"
+            if ! operation_container_receipt "$identifier" "$cid"; then
+                printf -v pending_diagnostic '%sCannot confirm acquisition %s removal: its container ID was not admitted; evidence remains in %s.\n' "$pending_diagnostic" "$role" "$scratch"
                 cleanup_failed=true
-            else
-                if inference_native 'acquisition worker removal' "$metadata_timeout" discard "${engine[@]}" rm --force "$worker_id"; then removal_status=0; else removal_status=$?; fi
-                pending_diagnostic+=$inference_diagnostic
-                if [[ $inference_cancellation_status != 0 ]]; then cleanup_cancellation=$inference_cancellation_status; fi
-                if [[ "$removal_status" != 0 ]] || ! "$inference_retirement_confirmed"; then
-                    printf -v pending_diagnostic '%sCannot confirm acquisition worker removal; container ID is recorded in %s/worker.cid.\n' "$pending_diagnostic" "$scratch"
-                    cleanup_failed=true
-                fi
+                continue
             fi
-        fi
-        if "$inference_retirement_confirmed" && [[ -n "$scratch" && ( -e "$scratch/proxy.cid" || -L "$scratch/proxy.cid" || -n "$proxy_id" ) ]]; then
-            if ! operation_container_receipt "$proxy_id" "$scratch/proxy.cid"; then
-                printf -v pending_diagnostic '%sCannot confirm proxy removal: its container ID was not admitted; evidence remains in %s.\n' "$pending_diagnostic" "$scratch"
+            removal_status=0
+            inference_native "acquisition $role removal" "$metadata_timeout" discard "${engine[@]}" rm --force "$identifier" || removal_status=$?
+            pending_diagnostic+=$inference_diagnostic
+            if [[ $inference_cancellation_status != 0 ]]; then cleanup_cancellation=$inference_cancellation_status; fi
+            if [[ $removal_status != 0 ]]; then removal_failed=true; fi
+            if ! "$inference_retirement_confirmed"; then cleanup_failed=true; break; fi
+            filters+=(--filter "id=$identifier")
+        done
+        if ! "$cleanup_failed" && (( ${#filters[@]} )); then
+            # A successful remove reply alone cannot release mounted inputs.
+            removal_status=0
+            inference_native 'acquisition container absence' "$metadata_timeout" stdio bash -eu -c '
+                receipt=$1; shift
+                umask 077
+                ulimit -f 4
+                exec "$@" > "$receipt" 2> "$receipt.stderr"
+            ' bash "$scratch/residue" "${engine[@]}" ps --all --quiet --no-trunc "${filters[@]}" || removal_status=$?
+            pending_diagnostic+=$inference_diagnostic
+            if [[ $inference_cancellation_status != 0 ]]; then cleanup_cancellation=$inference_cancellation_status; fi
+            if [[ $removal_status != 0 || -s $scratch/residue ]] || ! "$inference_retirement_confirmed" \
+                || ! operation_private_receipt "$scratch/residue" || ! operation_private_receipt "$scratch/residue.stderr"; then
+                printf -v pending_diagnostic '%sCannot confirm acquisition container absence (status %s). Inspect %q and its .stderr if present.\n' "$pending_diagnostic" "$removal_status" "$scratch/residue"
                 cleanup_failed=true
-            else
-                if inference_native 'acquisition proxy removal' "$metadata_timeout" discard "${engine[@]}" rm --force "$proxy_id"; then removal_status=0; else removal_status=$?; fi
-                pending_diagnostic+=$inference_diagnostic
-                if [[ $inference_cancellation_status != 0 ]]; then cleanup_cancellation=$inference_cancellation_status; fi
-                if [[ "$removal_status" != 0 ]] || ! "$inference_retirement_confirmed"; then
-                    printf -v pending_diagnostic '%sCannot confirm proxy removal; container ID is recorded in %s/proxy.cid.\n' "$pending_diagnostic" "$scratch"
-                    cleanup_failed=true
-                fi
+            elif "$removal_failed"; then
+                pending_diagnostic+=$'Acquisition removal returned an error, container absence confirmed.\n'
             fi
         fi
-        if "$cleanup_failed" && [[ "$status" == 0 ]]; then status=1; fi
+        if [[ $status == 0 ]] && { "$cleanup_failed" || "$removal_failed"; }; then status=1; fi
         if "$inference_retirement_confirmed"; then
             # Keep failed metadata/engine-removal evidence. A worker's ordinary
             # exit alone needs no new diagnostic and does not retain metadata.
-            if ! "$cleanup_failed" && ! "$retain_preflight_receipts" && [[ -z "$pending_diagnostic" && -n "$scratch" ]]; then
+            if ! "$cleanup_failed" && ! "$retain_receipts" && [[ -n "$scratch" ]]; then
                 if rm -rf -- "$scratch" 2>/dev/null; then scratch=; else
                     scratch_status=$?
                     if [[ "$status" == 0 ]]; then status=1; fi
@@ -328,36 +362,7 @@ if "$print_command"; then
     printf '%q ' "${engine[@]}" start PROXY_ID; printf '\n'
     proxy_port=PORT
 else
-    mkdir -m 700 -- "$scratch/proxy-create"
-    # The parent owns these bytes; the native retirement fact never crosses a
-    # command-substitution subshell. Both output streams have independent caps.
-    if inference_native 'acquisition proxy creation' "$metadata_timeout" stdio bash -eu -c '
-        directory=$1; shift
-        umask 077
-        ulimit -f 4
-        exec "$@" > "$directory/stdout" 2> "$directory/stderr"
-    ' bash "$scratch/proxy-create" "${proxy[@]}"; then create_status=0; else create_status=$?; fi
-    pending_diagnostic+=$inference_diagnostic
-    if ! "$inference_retirement_confirmed"; then exit "$create_status"; fi
-    candidate=
-    if operation_private_receipt "$scratch/proxy-create/stdout" \
-        && IFS= read -r -N 64 candidate < "$scratch/proxy-create/stdout" \
-        && operation_container_receipt "$candidate" "$scratch/proxy-create/stdout" \
-        && operation_container_receipt "$candidate" "$scratch/proxy.cid"; then
-        proxy_id=$candidate
-    fi
-    # A failed create can still have published its exact stdout/CID pair. That
-    # pair owns cleanup, while the failed status still forbids starting it.
-    if [[ "$create_status" != 0 ]]; then
-        printf -v pending_diagnostic '%sCannot start acquisition proxy: its create client failed (status %s); private receipts remain in %s/proxy-create.\n' "$pending_diagnostic" "$create_status" "$scratch"
-        exit "$create_status"
-    fi
-    # Diagnostic completeness gates startup, not the independently admitted
-    # stdout/CID pair's authority to remove this known container during cleanup.
-    if [[ -z "$proxy_id" ]] || ! operation_private_receipt "$scratch/proxy-create/stderr"; then
-        printf -v pending_diagnostic '%s%s\n' "$pending_diagnostic" 'Cannot start acquisition proxy: create must return one full lowercase container ID matching its CID file; private output receipts must be regular sub-limit files.'
-        exit 2
-    fi
+    create_acquisition_container proxy proxy_id "${proxy[@]}"
     if inference_native 'acquisition proxy start' "$metadata_timeout" discard "${engine[@]}" start "$proxy_id"; then start_status=0; else start_status=$?; fi
     pending_diagnostic+=$inference_diagnostic
     if ! "$inference_retirement_confirmed" || [[ "$start_status" != 0 ]]; then exit "$start_status"; fi
@@ -452,30 +457,7 @@ if "$print_command"; then
     printf '%q ' "${worker[@]}"; printf '\n'
     printf '%q ' "${engine[@]}" start --attach WORKER_ID; printf '\n'
 else
-    mkdir -m 700 -- "$scratch/worker-create"
-    if inference_native 'acquisition worker creation' "$metadata_timeout" stdio bash -eu -c '
-        directory=$1; shift
-        umask 077
-        ulimit -f 4
-        exec "$@" > "$directory/stdout" 2> "$directory/stderr"
-    ' bash "$scratch/worker-create" "${worker[@]}"; then create_status=0; else create_status=$?; fi
-    pending_diagnostic+=$inference_diagnostic
-    if ! "$inference_retirement_confirmed"; then exit "$create_status"; fi
-    candidate=
-    if operation_private_receipt "$scratch/worker-create/stdout" \
-        && IFS= read -r -N 64 candidate < "$scratch/worker-create/stdout" \
-        && operation_container_receipt "$candidate" "$scratch/worker-create/stdout" \
-        && operation_container_receipt "$candidate" "$scratch/worker.cid"; then
-        worker_id=$candidate
-    fi
-    if [[ "$create_status" != 0 ]]; then
-        printf -v pending_diagnostic '%sCannot start acquisition worker: its create client failed (status %s); private receipts remain in %s/worker-create.\n' "$pending_diagnostic" "$create_status" "$scratch"
-        exit "$create_status"
-    fi
-    if [[ -z "$worker_id" ]] || ! operation_private_receipt "$scratch/worker-create/stderr"; then
-        printf -v pending_diagnostic '%s%s\n' "$pending_diagnostic" 'Cannot start acquisition worker: create must return one full lowercase container ID matching its CID file; private output receipts must be regular sub-limit files.'
-        exit 2
-    fi
+    create_acquisition_container worker worker_id "${worker[@]}"
     # Preserve the worker’s live streams and duration. The shared owner offers
     # TERM before escalation and joins its held group even if CID cleanup fails.
     if inference_native 'acquisition worker attachment' untimed stdio "${engine[@]}" start --attach "$worker_id"; then status=0; else status=$?; fi
