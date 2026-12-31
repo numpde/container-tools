@@ -17,6 +17,7 @@ import time
 import unittest
 from contextlib import suppress
 from pathlib import Path
+from types import FrameType
 from unittest.mock import patch
 
 
@@ -35,8 +36,11 @@ class CapturedNativeTests(unittest.TestCase):
         self.helper.write_bytes(Path("tools/inference_native.sh").read_bytes())
         self.bin = self.root / "bin"
         self.bin.mkdir()
+        utility = Path(__file__).resolve().parent / "fixtures/native_command.py"
+
         for name in ("mv", "head", "rm"):
-            (self.bin / name).symlink_to(Path(__file__).resolve())
+            (self.bin / name).symlink_to(utility)
+
         self.observation = self.root / "client.json"
         self.control = self.root / "control.json"
         self.environment = os.environ | {
@@ -57,6 +61,55 @@ class CapturedNativeTests(unittest.TestCase):
             # only when mv publishes status or head reads that status file.
             "NATIVE_STATUS_MUTATION": "",
         }
+
+    def test_fault_commands_are_reached_through_shell_path(self):
+        """The real utilities must never silently substitute for our injected ports."""
+        pending = self.root / "status.pending"
+
+        pending.write_text("123\n")
+        receipt = self.root / "status.ready"
+
+        moved = subprocess.run(
+            ["bash", "-c", 'mv -- "$1" "$2"', "bash", str(pending), str(receipt)],
+            env=self.environment | {"NATIVE_PUBLICATION_FAILURE": "ready"},
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+
+        self.assertEqual(29, moved.returncode, msg=moved.stderr)
+        self.assertTrue(self.control.is_file())
+        self.assertTrue(pending.exists())
+        self.assertFalse(receipt.exists())
+
+        status_file = self.root / "status"
+
+        status_file.write_text("0\n")
+
+        read = subprocess.run(
+            ["bash", "-c", 'head -c 5 "$1"', "bash", str(status_file)],
+            env=self.environment | {"NATIVE_STATUS_MUTATION": "read-error"},
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+
+        self.assertEqual(31, read.returncode, msg=read.stderr)
+        self.assertEqual("", read.stdout)
+
+        removed = subprocess.run(
+            ["bash", "-c", 'rm -f -- "$1"', "bash", str(status_file)],
+            env=self.environment | {"NATIVE_CLEANUP_FAILURE": "1"},
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+
+        self.assertEqual(23, removed.returncode, msg=removed.stderr)
+        self.assertTrue(status_file.exists())
 
     def test_native_status_is_owned_at_construction_and_required_by_the_client(self):
         with patch.dict(os.environ, {"NATIVE_STATUS": "37"}):
@@ -992,17 +1045,47 @@ class CapturedNativeTests(unittest.TestCase):
         self.assertNotIn("deadline elapsed", result.stderr)
         self.assert_client_retired()
 
+    def run_readied_expiry(self, *, behavior, additions=None):
+        """Exercise the actual timeout only after the native TERM handler exists."""
+        (command, environment) = self.command(budget="5")
+        scenario_environment = environment | {"NATIVE_BEHAVIOR": behavior}
+
+        if additions is not None:
+            scenario_environment.update(additions)
+
+        child_process = subprocess.Popen(
+            command,
+            env=scenario_environment,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+
+        self.addCleanup(self.retire_probe, child_process)
+        self.await_term_handler()
+        self.assertIsNone(child_process.poll(), msg="The native client expired before its handler was ready.")
+        (stdout, stderr) = child_process.communicate(timeout=12)
+
+        self.retain_cleanup(stderr)
+        self.assertEqual("", stdout)
+
+        return (child_process.returncode, stderr)
+
     def test_resistant_expiry_forwards_term_and_retires_the_full_group(self):
-        result = self.run_native(budget="0.1", additions={"NATIVE_BEHAVIOR": "resistant"})
-        self.assertEqual(124, result.returncode, msg=result.stderr)
-        self.assertIn("deadline elapsed", result.stderr)
-        self.assertTrue((self.root / "term-observed").exists(), msg="the actual client never received deadline TERM")
+        (status, diagnostic) = self.run_readied_expiry(behavior="resistant")
+
+        self.assertEqual(124, status, msg=diagnostic)
+        self.assertIn("deadline elapsed", diagnostic)
+        self.assertEqual("TERM\n", (self.root / "term-observed").read_text())
         self.assert_client_retired()
 
     def test_late_success_after_confirmed_expiry_cannot_report_success(self):
-        result = self.run_native(budget="0.1", additions={"NATIVE_BEHAVIOR": "late-success"})
-        self.assertEqual(124, result.returncode, msg=result.stderr)
-        self.assertIn("deadline elapsed", result.stderr)
+        (status, diagnostic) = self.run_readied_expiry(behavior="late-success")
+
+        self.assertEqual(124, status, msg=diagnostic)
+        self.assertIn("deadline elapsed", diagnostic)
+        self.assertEqual("completed after TERM\n", (self.root / "late-success-returned").read_text())
         self.assert_client_retired()
 
     def test_cli_signal_dispositions_are_native(self):
@@ -1201,12 +1284,14 @@ class CapturedNativeTests(unittest.TestCase):
                 self.assert_client_retired()
 
     def test_failed_expiry_publication_cannot_claim_a_confirmed_deadline(self):
-        result = self.run_native(
-            budget="0.1", additions={"NATIVE_PUBLICATION_FAILURE": "deadline", "NATIVE_BEHAVIOR": "resistant"}
+        (status, diagnostic) = self.run_readied_expiry(
+            behavior="resistant",
+            additions={"NATIVE_PUBLICATION_FAILURE": "deadline"}
         )
-        self.assertEqual(1, result.returncode, msg=result.stderr)
-        self.assertIn("publication failed", result.stderr)
-        self.assertNotIn("deadline elapsed", result.stderr)
+
+        self.assertEqual(1, status, msg=diagnostic)
+        self.assertIn("publication failed", diagnostic)
+        self.assertNotIn("deadline elapsed", diagnostic)
         self.assert_client_retired()
 
     def test_drain_failure_preserves_native_failure_and_rejects_success(self):
@@ -1251,6 +1336,55 @@ class CapturedNativeTests(unittest.TestCase):
         )
         result = subprocess.run(command, env=os.environ, text=True, capture_output=True, timeout=5, check=False)
         self.assertEqual(0, result.returncode, msg=result.stderr)
+
+    def test_cleanup_finishes_when_the_caller_ignores_cancellation(self) -> None:
+        program = r'''source "$1"
+trap '' HUP INT TERM
+before=$(trap -p HUP INT TERM)
+inference_native cleanup 3 stdio bash -ec '
+    kill -HUP "$1"
+    kill -INT "$1"
+    kill -TERM "$1"
+    sleep 0.2
+    echo finished
+' bash "$BASHPID"
+[[ $(trap -p HUP INT TERM) == "$before" ]]
+'''
+        cleanup = subprocess.run(
+            ['bash', '-euc', program, 'bash', str(self.helper)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+
+        self.assertEqual(0, cleanup.returncode, msg=cleanup.stderr)
+        self.assertEqual('finished\n', cleanup.stdout)
+
+    def test_ignored_caller_signals_preserve_deadlines_and_restore_dispositions(self):
+        program = r'''source "$1"
+trap '' HUP INT TERM
+before=$(trap -p HUP INT TERM)
+status=0
+"$2" ignored-parent-deadline 0.1 "$3" bash -c 'sleep 5' || status=$?
+[[ $(trap -p HUP INT TERM) == "$before" ]] || exit 97
+printf '%s %s %s\n' "$status" "$inference_cancellation_status" "$inference_retirement_confirmed"
+printf '%s' "$inference_diagnostic" >&2
+'''
+
+        for entry in ('inference_native', 'container_native'):
+            for disposition in ('stdio', 'discard'):
+                with self.subTest(entry=entry, disposition=disposition):
+                    result = subprocess.run(
+                        ['bash', '-euc', program, 'bash', str(self.helper), entry, disposition],
+                        env=os.environ,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+
+                    self.assertEqual(0, result.returncode, msg=result.stderr)
+                    self.assertEqual('124 0 true\n', result.stdout)
+                    self.assertIn('deadline elapsed', result.stderr)
 
     def test_cleanup_cancellation_preserves_signal_status_and_actual_directory_effect(self):
         for effect in ("1", "after-delete"):
@@ -1793,82 +1927,507 @@ class StdioNativeTests(unittest.TestCase):
         self.assertNotIn(b"command.log", stderr)
 
 
-def fixture_command(name):
-    """Inject only named local file faults; all other operations use native tools."""
-    arguments = sys.argv[1:]
-    if name == "mv":
-        phase = os.environ["NATIVE_PUBLICATION_FAILURE"]
-        source, target = map(Path, arguments[-2:])
-        receipt = target.parent / "status.ready"
-        if target.name == "status.ready":
-            anchor = int(source.read_text())
-        elif receipt.exists():
-            anchor = int(receipt.read_text())
-        else:
-            anchor = 0
-        Path(os.environ["NATIVE_CONTROL"]).write_text(json.dumps({"anchor": anchor, "directory": str(target.parent)}))
-        if target.name == "status.ready" and os.environ.get("NATIVE_CORRUPT_READY") == "1":
-            source.write_bytes(b"not-the-anchor\n")
-        if target.name == "status.release" and phase.startswith("release-"):
-            if phase == "release-fifo":
-                os.mkfifo(target)
-            elif phase == "release-directory":
-                target.mkdir()
+class ControllerNativeTests(unittest.TestCase):
+    """Qualify cooperative controller completion for nested operations."""
+
+    def setUp(self) -> None:
+        # Compose the finite files/tools without discovering its original tests.
+        self.fixture = CapturedNativeTests()
+
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.root = self.fixture.root
+        self.helper = self.fixture.helper
+
+    # silent-defaults: allow-contract -- The local probe declares ordinary status 0, no hold and untimed stdio; explicit overrides select scenarios; proof=tests/repository/test_inference_native.py::ControllerNativeTests.test_ordinary_status_and_closed_entry_contract_preserve_provenance
+    def launch(
+        self,
+        *,
+        status: int = 0,
+        hold: bool = False,
+        budget: str = "untimed",
+        result: str = "stdio",
+        prefix: str = "",
+        additions: dict[str, str] | None = None,
+    ) -> subprocess.Popen[bytes]:
+        for name in (
+            "client.json",
+            "control.json",
+            "signals",
+            "finish",
+            "outcome",
+            "diagnostic",
+            "pre-release-phase",
+            "pre-release-cancelled",
+            "pre-release-continue",
+        ):
+            (self.root / name).unlink(missing_ok=True)
+
+        # silent-defaults: allow-contract -- The hold argument becomes an explicit closed 0/1 fixture selector; proof=tests/repository/test_inference_native.py::ControllerNativeTests.test_original_signals_wait_for_the_same_delayed_completion
+        environment = self.fixture.environment | {
+            "NATIVE_STATUS": str(status),
+            "CONTROLLER_HOLD": "1" if hold else "0",
+            "CONTROLLER_ROOT": str(self.root),
+        }
+
+        if additions is not None:
+            environment |= additions
+
+        command = [
+            "/bin/bash",
+            "-euc",
+            'source "$1"; inference_diagnostic=; inference_cancellation_status=0; '
+            "trap 'status=$?; trap - EXIT; "
+            'printf "%s %s %s %s\\n" "$status" "$inference_cancellation_status" "$inference_retirement_confirmed" "$inference_dispatch_attempted" > "$CONTROLLER_ROOT/outcome"; '
+            'printf "%s" "$inference_diagnostic" > "$CONTROLLER_ROOT/diagnostic"; exit "$status"\' EXIT; '
+            + prefix
+            + 'controller_native probe "$2" "$3" "$4" "$5" controller-client',
+            "bash",
+            str(self.helper),
+            budget,
+            result,
+            sys.executable,
+            str(Path(__file__).resolve()),
+        ]
+
+        stdout = (self.root / "stdout").open("wb")
+        stderr = (self.root / "stderr").open("wb")
+
+        self.addCleanup(stdout.close)
+        self.addCleanup(stderr.close)
+
+        return subprocess.Popen(command, env=environment, stdout=stdout, stderr=stderr, start_new_session=True)
+
+    # silent-defaults: allow-contract -- Four seconds bounds fixture observation while WNOWAIT retains the caller identity for retirement checks; proof=tests/repository/test_inference_native.py::ControllerNativeTests.test_original_signals_wait_for_the_same_delayed_completion
+    def wait_terminal(self, process: subprocess.Popen[bytes], *, seconds: float = 4) -> os.waitid_result:
+        deadline = time.monotonic() + seconds
+
+        while time.monotonic() < deadline:
+            observed = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+
+            if observed is not None:
+                return observed
+
+            time.sleep(0.01)
+
+        raise self.failureException("The owned caller did not reach a waitable terminal state.")
+
+    def observe_anchor(self, process: subprocess.Popen[bytes]) -> tuple[int, Path]:
+        control = json.loads(self.fixture.control.read_text())
+        anchor = control["anchor"]
+        directory = Path(control["directory"])
+
+        self.assertEqual(anchor, os.getpgid(anchor))
+        self.assertEqual(process.pid, os.getsid(anchor))
+
+        try:
+            command_line = Path("/proc", str(anchor), "cmdline").read_bytes()
+        except FileNotFoundError as error:
+            # Only disappearance of the already selected proc entry is a race;
+            # missing fixture/control/evidence files must still fail normally.
+            raise ProcessLookupError(anchor) from error
+
+        arguments = command_line.split(b"\0")[:-1]
+
+        self.assertEqual([b"bash", b"-c"], arguments[:2])
+
+        self.assertTrue(
+            arguments[2].startswith(
+                b"\n"
+                b"        receipt=$1 parent=$2 budget=$3 timed_program=$4 deadline_signal=$5 grace=$6; shift 6\n"
+            )
+        )
+
+        self.assertEqual(
+            [b"bash", os.fsencode(directory / "status"), str(process.pid).encode(), b"untimed"],
+            arguments[3:7]
+        )
+
+        self.assertEqual([b"", b""], arguments[8:10])
+        ready = directory / "status.ready"
+
+        self.assertTrue(ready.is_file() and not ready.is_symlink())
+        self.assertEqual(f"{anchor}\n".encode(), ready.read_bytes())
+
+        return (anchor, directory)
+
+    def rescue(self, process: subprocess.Popen[bytes], admitted: tuple[int, Path] | None) -> None:
+        # Never reap the session owner before checking an observed held group.
+        if process.returncode is not None:
+            return
+
+        if os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is None:
+            os.killpg(process.pid, signal.SIGTERM)
+
+            try:
+                self.wait_terminal(process, seconds=1)
+            except self.failureException:
+                os.killpg(process.pid, signal.SIGKILL)
+                self.wait_terminal(process, seconds=2)
+
+        if admitted is not None:
+            (anchor, directory) = admitted
+
+            try:
+                current = self.observe_anchor(process)
+            except ProcessLookupError:
+                current = None
+
+            if current is not None:
+                self.assertEqual(admitted, current)
+                os.killpg(anchor, signal.SIGKILL)
+
+            deadline = time.monotonic() + 2
+
+            while time.monotonic() < deadline:
+                try:
+                    os.killpg(anchor, 0)
+                except ProcessLookupError:
+                    break
+
+                time.sleep(0.01)
             else:
-                target.symlink_to(source)
-            return 0
-        if target.name == "status." + phase or (target.name == "status" and phase == "status"):
-            if os.environ.get("NATIVE_CANCEL_PUBLICATION") == "1":
-                parent = int(Path("/proc", str(anchor), "stat").read_text().split()[3])
-                os.kill(parent, signal.SIGTERM)
-            if "NATIVE_PUBLICATION_FAILED_AT" in os.environ:
-                Path(os.environ["NATIVE_PUBLICATION_FAILED_AT"]).write_text(str(time.monotonic()))
-            return 29
-        if target.name == "status":
-            mutation = os.environ["NATIVE_STATUS_MUTATION"]
-            values = {
-                "nul": b"0\0\n",
-                "cr": b"0\r\n",
-                "missing-lf": b"0",
-                "extra-lf": b"0\n\n",
-                "extra-line": b"0\n7\n",
-                "negative": b"-1\n",
-                "256": b"256\n",
-                "text": b"unknown\n",
-            }
-            if mutation in values:
-                source.write_bytes(values[mutation])
-            if mutation == "symlink":
-                target.symlink_to(source)
-                return 0
-            if mutation in {"fifo", "directory", "deadline-fifo", "deadline-directory", "deadline-symlink"}:
-                if mutation.startswith("deadline-"):
-                    target = target.parent / "status.deadline"
-                if mutation.endswith("fifo"):
-                    os.mkfifo(target)
-                elif mutation.endswith("directory"):
-                    target.mkdir()
+                raise self.failureException("The admitted held group survived the fixture's bounded rescue.")
+
+            subprocess.run(["/bin/rm", "-rf", "--", str(directory)], check=True)
+
+        process.communicate(timeout=3)
+
+    def test_original_signals_wait_for_the_same_delayed_completion(self) -> None:
+        process = self.launch(hold=True)
+        admitted = None
+
+        try:
+            self.fixture.await_file(self.fixture.observation)
+            admitted = self.observe_anchor(process)
+            observed = json.loads(self.fixture.observation.read_text())
+
+            process.send_signal(signal.SIGTERM)
+            deadline = time.monotonic() + 3
+
+            while time.monotonic() < deadline:
+                if (self.root / "signals").exists() and ((self.root / "signals").read_text() == "15\n"):
+                    break
+
+                time.sleep(0.01)
+
+            self.assertEqual("15\n", (self.root / "signals").read_text())
+            started = time.monotonic()
+
+            while (time.monotonic() - started) < 2.2:
+                self.assertIsNone(os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG))
+                self.assertTrue(Path("/proc", str(observed["pid"])).exists())
+                self.assertEqual(admitted, self.observe_anchor(process))
+                self.assertFalse((admitted[1] / "status").exists())
+                time.sleep(0.02)
+
+            process.send_signal(signal.SIGINT)
+            deadline = time.monotonic() + 3
+
+            while (
+                ((self.root / "signals").read_text() != "15\n"
+                    "2\n") and
+                (time.monotonic() < deadline)
+            ):
+                time.sleep(0.01)
+
+            self.assertEqual("15\n"
+                "2\n",
+                (self.root / "signals").read_text())
+
+            self.assertFalse((admitted[1] / "status.deadline").exists())
+            (self.root / "finish").write_text("finish\n")
+            terminal = self.wait_terminal(process)
+
+            self.assertEqual(130, terminal.si_status)
+            self.assertEqual("130 130 true true\n", (self.root / "outcome").read_text())
+            self.assertEqual(b"stdout\0\xff\n", (self.root / "stdout").read_bytes())
+            self.assertEqual(b"stderr\0\xfe\n", (self.root / "stderr").read_bytes())
+            self.assertEqual("", (self.root / "diagnostic").read_text())
+            self.fixture.assert_client_retired()
+
+            with self.assertRaises(ProcessLookupError):
+                os.killpg(admitted[0], 0)
+
+            self.assertFalse(admitted[1].exists())
+            process.communicate(timeout=3)
+            self.assertEqual(130, process.returncode)
+        finally:
+            self.rescue(process, admitted)
+
+    def test_ordinary_status_and_closed_entry_contract_preserve_provenance(self) -> None:
+        for status in (0, 143):
+            with self.subTest(status=status):
+                process = self.launch(status=status, hold=True)
+                admitted = None
+
+                try:
+                    self.fixture.await_file(self.fixture.observation)
+                    admitted = self.observe_anchor(process)
+
+                    (self.root / "finish").write_text("finish\n")
+                    terminal = self.wait_terminal(process)
+
+                    self.assertEqual(status, terminal.si_status)
+                    self.assertEqual(f"{status} 0 true true\n", (self.root / "outcome").read_text())
+                    self.assertEqual(b"stdout\0\xff\n", (self.root / "stdout").read_bytes())
+                    self.assertEqual(b"stderr\0\xfe\n", (self.root / "stderr").read_bytes())
+                    self.assertEqual("", (self.root / "diagnostic").read_text())
+                    self.fixture.assert_client_retired()
+
+                    with self.assertRaises(ProcessLookupError):
+                        os.killpg(admitted[0], 0)
+
+                    self.assertFalse(admitted[1].exists())
+                    process.communicate(timeout=3)
+                    self.assertEqual(status, process.returncode)
+                finally:
+                    self.rescue(process, admitted)
+
+        for (budget, result) in (("10", "stdio"), ("untimed", "discard")):
+            with self.subTest(budget=budget, result=result):
+                process = self.launch(budget=budget, result=result)
+
+                try:
+                    terminal = self.wait_terminal(process)
+
+                    self.assertEqual(2, terminal.si_status)
+                    self.assertEqual("2 0 true false\n", (self.root / "outcome").read_text())
+                    self.assertFalse(self.fixture.observation.exists())
+                    self.assertFalse(self.fixture.control.exists())
+                    self.assertEqual(b"", (self.root / "stdout").read_bytes())
+                    self.assertEqual(b"", (self.root / "stderr").read_bytes())
+
+                    self.assertEqual(
+                        "Cannot own controller: cooperative completion requires untimed stdio.\n",
+                        (self.root / "diagnostic").read_text(),
+                    )
+
+                    process.communicate(timeout=3)
+                    self.assertEqual(2, process.returncode)
+                finally:
+                    self.rescue(process, None)
+
+    def test_pre_release_cancellation_does_not_dispatch(self) -> None:
+        seam = '    if "$ready" && [[ $status == 0 && $cancelled == 0 ]]; then\n'
+        source = self.helper.read_text()
+
+        self.assertEqual(1, source.count(seam))
+
+        phase = """    printf 'ready\\n' > "$CONTROLLER_ROOT/pre-release-phase"
+    while [[ ! -e "$CONTROLLER_ROOT/pre-release-continue" ]]; do
+        if [[ $cancelled != 0 && ! -e "$CONTROLLER_ROOT/pre-release-cancelled" ]]; then
+            printf '%s\\n' "$cancelled" > "$CONTROLLER_ROOT/pre-release-cancelled"
+        fi
+        sleep 0.01
+    done
+"""
+
+        self.helper.write_text(source.replace(seam, phase + seam, 1))
+        process = self.launch(hold=True)
+        admitted = None
+
+        try:
+            self.fixture.await_file(self.root / "pre-release-phase")
+            admitted = self.observe_anchor(process)
+
+            self.assertFalse((admitted[1] / "status.release").exists())
+            self.assertFalse(self.fixture.observation.exists())
+            process.send_signal(signal.SIGTERM)
+            deadline = time.monotonic() + 3
+
+            while time.monotonic() < deadline:
+                acknowledgement = self.root / "pre-release-cancelled"
+
+                if acknowledgement.exists() and (acknowledgement.read_text() == "143\n"):
+                    break
+
+                time.sleep(0.01)
+
+            self.assertEqual("143\n", (self.root / "pre-release-cancelled").read_text())
+            (self.root / "pre-release-continue").write_text("continue\n")
+            terminal = self.wait_terminal(process)
+
+            self.assertEqual(143, terminal.si_status)
+            self.assertEqual("143 143 true false\n", (self.root / "outcome").read_text())
+            self.assertFalse(self.fixture.observation.exists())
+            control = json.loads(self.fixture.control.read_text())
+
+            self.assertFalse((Path(control["directory"]) / "status.release").exists())
+            self.fixture.assert_retired(control["anchor"])
+
+            with self.assertRaises(ProcessLookupError):
+                os.killpg(control["anchor"], 0)
+
+            self.assertFalse(Path(control["directory"]).exists())
+            self.assertEqual(b"", (self.root / "stdout").read_bytes())
+            self.assertEqual(b"", (self.root / "stderr").read_bytes())
+            self.assertEqual("", (self.root / "diagnostic").read_text())
+            process.communicate(timeout=3)
+            self.assertEqual(143, process.returncode)
+        finally:
+            self.rescue(process, admitted)
+
+    def test_failed_release_staging_retires_the_waiting_anchor(self) -> None:
+        prefix = (
+            'mktemp() { local directory; directory=$(command mktemp "$@") || return; '
+            'mkdir -- "$directory/status.release.pending"; echo "$directory"; }; '
+        )
+        process = self.launch(hold=True, prefix=prefix)
+        admitted = None
+
+        try:
+            terminal = self.wait_terminal(process)
+            control = json.loads(self.fixture.control.read_text())
+            directory = Path(control["directory"])
+
+            if directory.exists():
+                admitted = self.observe_anchor(process)
+
+            self.assertEqual(1, terminal.si_status)
+            self.assertEqual("1 0 true false\n", (self.root / "outcome").read_text())
+            self.assertIn("native parent release could not be published", (self.root / "diagnostic").read_text())
+            self.assertFalse(self.fixture.observation.exists())
+            self.fixture.assert_retired(control["anchor"])
+            self.assertFalse(directory.exists())
+        finally:
+            self.rescue(process, admitted)
+
+    def test_release_attempt_failure_retains_a_dispatched_controller(self) -> None:
+        prefix = (
+            'mv() { if [[ "${@: -1}" == */status.release ]]; then '
+            'command mv "$@"; return 29; else command mv "$@"; fi; }; export -f mv; '
+        )
+
+        process = self.launch(hold=True, prefix=prefix)
+        admitted = None
+
+        try:
+            self.fixture.await_file(self.fixture.observation)
+            admitted = self.observe_anchor(process)
+            observed = json.loads(self.fixture.observation.read_text())
+
+            self.wait_terminal(process)
+            self.assertTrue(Path("/proc", str(observed["pid"])).exists())
+            self.assertEqual(29, os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG).si_status)
+            self.assertEqual("29 0 false true\n", (self.root / "outcome").read_text())
+            self.assertTrue((admitted[1] / "status.release").is_file())
+            self.assertFalse((admitted[1] / "status").exists())
+            self.assertIn("native parent release could not be published", (self.root / "diagnostic").read_text())
+            self.assertIn(str(admitted[1]), (self.root / "diagnostic").read_text())
+        finally:
+            self.rescue(process, admitted)
+
+    def test_untrusted_completion_never_authorizes_controller_kill(self) -> None:
+        for phase in ("nul", "publication", "deadline", "deadline-fifo"):
+            with self.subTest(phase=phase):
+                additions = {}
+                prefix = ""
+
+                if phase == "publication":
+                    additions["NATIVE_PUBLICATION_FAILURE"] = "status"
+                elif phase == "deadline":
+                    prefix = (
+                        'mv() { if [[ "${@: -1}" == */status ]]; then '
+                        'printf "expired\\n" > "${@: -1}.deadline"; return 0; '
+                        'else command mv "$@"; fi; }; export -f mv; '
+                    )
                 else:
-                    target.symlink_to(source)
-                return 0
-    if name == "head" and arguments[-1].endswith("/status") and os.environ["NATIVE_STATUS_MUTATION"] == "read-error":
-        return 31
-    if name == "head" and arguments == ["-c", "8388608"] and os.environ.get("NATIVE_DRAIN_FAILURE") == "1":
-        return 33
-    if name == "rm" and os.environ.get("NATIVE_CLEANUP_FAILURE") == "1":
-        if "NATIVE_CANCEL_CLEANUP" in os.environ:
-            os.kill(os.getppid(), int(os.environ["NATIVE_CANCEL_CLEANUP"]))
-        return 23
-    if name == "rm" and os.environ.get("NATIVE_CLEANUP_FAILURE") == "after-delete":
-        # Actual deletion plus a secondary failure must not invent retained files
-        # or block the stdio owner by writing another message to its native pipe.
-        subprocess.run(["/bin/rm", *arguments], check=True)
-        if "NATIVE_CANCEL_CLEANUP" in os.environ:
-            os.kill(os.getppid(), int(os.environ["NATIVE_CANCEL_CLEANUP"]))
-        sys.stderr.write("fixture cleanup failed after deletion\n")
-        return 23
-    os.execv("/bin/" + name, [name, *arguments])
-    return 97
+                    additions["NATIVE_STATUS_MUTATION"] = phase
+
+                process = self.launch(hold=True, prefix=prefix, additions=additions)
+                admitted = None
+
+                try:
+                    self.fixture.await_file(self.fixture.observation)
+                    admitted = self.observe_anchor(process)
+
+                    (self.root / "finish").write_text("finish\n")
+                    terminal = self.wait_terminal(process)
+
+                    self.assertEqual(admitted, self.observe_anchor(process))
+
+                    # silent-defaults: allow-contract -- NUL completion bytes require status 2 and the other untrusted completion phases require status 1; proof=tests/repository/test_inference_native.py::ControllerNativeTests.test_untrusted_completion_never_authorizes_controller_kill
+                    expected = 2 if phase == "nul" else 1
+
+                    self.assertEqual(expected, terminal.si_status)
+                    self.assertEqual(f"{expected} 0 false true\n", (self.root / "outcome").read_text())
+                    self.assertIn(str(admitted[1]), (self.root / "diagnostic").read_text())
+                    self.assertTrue(Path("/proc", str(admitted[0])).exists())
+
+                    if phase.startswith("deadline"):
+                        deadline = admitted[1] / "status.deadline"
+
+                        if phase == "deadline":
+                            self.assertEqual(b"expired\n", deadline.read_bytes())
+                        else:
+                            self.assertTrue(deadline.is_fifo())
+
+                        self.assertIn("unexpected deadline receipt", (self.root / "diagnostic").read_text())
+                    elif phase == "nul":
+                        self.assertEqual(b"0\0\n", (admitted[1] / "status").read_bytes())
+
+                        self.assertIn(
+                            "completion receipt must contain one byte-exact status",
+                            (self.root / "diagnostic").read_text(),
+                        )
+                    else:
+                        self.assertFalse((admitted[1] / "status").exists())
+                        self.assertIn("control publication failed", (self.root / "diagnostic").read_text())
+
+                    self.assertNotIn(b"ignored null byte", (self.root / "stderr").read_bytes())
+                finally:
+                    self.rescue(process, admitted)
+
+
+def controller_client() -> int:
+    root = Path(os.environ["CONTROLLER_ROOT"])
+    hold = os.environ["CONTROLLER_HOLD"]
+
+    if hold not in {"0", "1"}:
+        raise ValueError("Controller fixture requires an explicit hold selector.")
+
+    observed = {"pid": os.getpid(), "parent": os.getppid()}
+
+    def record_signal(signum: int, _frame: FrameType | None) -> None:
+        with (root / "signals").open("a") as target:
+            target.write(f"{signum}\n")
+
+    for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        signal.signal(signum, record_signal)
+
+    if hold == "1":
+        descendant = subprocess.Popen(["/bin/bash", "-c", "trap '' HUP INT TERM; exec sleep 60"])
+        observed["descendant"] = descendant.pid
+        ignored = sum((1 << (signum - 1)) for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM))
+        deadline = time.monotonic() + 3
+
+        while time.monotonic() < deadline:
+            fields = dict(
+                line.split(":", 1)
+                for line in Path("/proc", str(descendant.pid), "status").read_text().splitlines()
+                if ":" in line
+            )
+
+            if (int(fields["SigIgn"].strip(), 16) & ignored) == ignored:
+                break
+
+            time.sleep(0.01)
+        else:
+            raise RuntimeError("The actual descendant did not install all three ignored signal dispositions.")
+
+    pending = Path(os.environ["NATIVE_OBSERVATION"]).with_suffix(".pending")
+
+    pending.write_text(json.dumps(observed))
+    pending.replace(Path(os.environ["NATIVE_OBSERVATION"]))
+    os.write(1, b"stdout\0\xff\n")
+    os.write(2, b"stderr\0\xfe\n")
+
+    if hold == "1":
+        while not (root / "finish").is_file():
+            time.sleep(0.01)
+
+    return int(os.environ["NATIVE_STATUS"])
 
 
 def native_client():
@@ -1934,8 +2493,19 @@ def native_client():
         signal.signal(signal.SIGTERM, lambda *_: (observation.parent / "term-observed").write_text("TERM\n"))
         time.sleep(60)
     if behavior == "late-success":
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        time.sleep(0.3)
+        received_term = False
+
+        def accept_deadline(_signum, _frame):
+            nonlocal received_term
+            received_term = True
+
+        signal.signal(signal.SIGTERM, accept_deadline)
+
+        while not received_term:
+            time.sleep(0.01)
+
+        (observation.parent / "late-success-returned").write_text("completed after TERM\n")
+
     if behavior == "slow-success":
         time.sleep(0.4)
     if behavior == "closed-output":
@@ -1947,9 +2517,10 @@ def native_client():
 
 
 if __name__ == "__main__":
-    command_name = Path(sys.argv[0]).name
-    if command_name in {"mv", "head", "rm"}:
-        raise SystemExit(fixture_command(command_name))
+    if sys.argv[1:] == ["controller-client"]:
+        raise SystemExit(controller_client())
+
     if sys.argv[1:] == ["native-client"]:
         raise SystemExit(native_client())
+
     unittest.main()
