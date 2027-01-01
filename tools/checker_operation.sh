@@ -41,6 +41,17 @@ checker_call() {
     return "$status"
 }
 
+# The transport owns its proxy and worker. Forward cancellation and wait for
+# both to retire before releasing the identity probe and the client.
+checker_download() {
+    local status=0
+    controller_native 'dependency acquisition' untimed stdio bash "$root/tools/docker.sh" run \
+        --proxy-user "$checker_host_uid:$checker_host_gid" "$@" || status=$?
+    operation_diagnostic+=$inference_diagnostic
+    if [[ $status != 0 ]]; then return "$status"; fi
+    "$inference_retirement_confirmed" || return 2
+}
+
 checker_metadata() {
     local receipt=$1 status=0
     shift

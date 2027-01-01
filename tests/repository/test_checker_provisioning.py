@@ -40,10 +40,17 @@ class CheckerProvisioningTests(unittest.TestCase):
             arguments.append(f"NETWORK_INTERFACE={interface}")
         return subprocess.run(arguments, cwd=self.root, env=self.environment, capture_output=True, text=True, check=False)
 
-    def test_network_caller_supplies_worker_grants_and_literal_shared_cache(self):
-        (self.root / "tools/checker_operation.sh").write_text("""checker_begin() { :; }
-checker_host_identity() { checker_host_uid=0; checker_host_gid=0; }
+    def _stub_engine(self) -> None:
+        with (self.root / "tools/checker_operation.sh").open("a") as checker_script:
+            checker_script.write("""
+checker_host_identity() { checker_host_uid=0; checker_host_gid=0; export CHECKER_PID=$BASHPID; }
+docker_client_prepare() { select_docker_context; }
+docker_client_cleanup() { echo retired; }
+checker_run() { printf '%s\\0' "$@" > "$PROVISION_ARGUMENTS"; }
 """)
+
+    def test_network_caller_supplies_worker_grants_and_literal_shared_cache(self):
+        self._stub_engine()
         (self.root / "tools/docker.sh").write_text(
             'printf "%s\\0" "$@" > "$PROVISION_ARGUMENTS"\n'
             'printf "%s" "$CONTAINER_TOOLS_SELECTED_DOCKER_ENDPOINT" > "$PROVISION_ARGUMENTS.endpoint"\n'
@@ -64,11 +71,22 @@ checker_host_identity() { checker_host_uid=0; checker_host_gid=0; }
         self.assertIn("download", arguments)
         self.assertFalse(any("docker.sock" in value for value in arguments))
 
+    def test_download_cancellation_reaches_the_transport_before_checker_cleanup(self) -> None:
+        """Signal only the caller so terminal group delivery cannot mask missing forwarding."""
+        self._stub_engine()
+
+        (self.root / "tools/docker.sh").write_text("""trap 'echo stopped; exit 143' TERM
+kill -TERM "$CHECKER_PID"
+sleep 2
+""")
+
+        download = self.invoke_make("packages/linux-idmap/download", wheelhouse=".", interface="lo")
+
+        self.assertNotEqual(0, download.returncode)
+        self.assertEqual(["stopped", "retired"], download.stdout.splitlines()[-2:], msg=download.stderr)
+
     def test_offline_check_ignores_network_selector_and_grants_cache_read_only(self):
-        (self.root / "tools/checker_operation.sh").write_text('''checker_begin() { operation_directory=$root/probe; }
-checker_host_identity() { checker_host_uid=0; checker_host_gid=0; }
-checker_run() { printf '%s\\0' "$@" > "$PROVISION_ARGUMENTS"; }
-''')
+        self._stub_engine()
         result = self.invoke_make("checks/dependencies/check", wheelhouse=".", interface="missing-interface")
         self.assertEqual(0, result.returncode, msg=result.stderr)
         arguments = self.record.read_bytes().decode().split("\0")[:-1]

@@ -43,18 +43,9 @@ worker=(--pull never --read-only --user "$checker_host_uid:$checker_host_gid" --
     --mount "type=bind,src=$root/tools/container_guard.py,dst=/workspace/tools/container_guard.py,readonly"
     --mount "type=bind,src=$root/requirements/checker-dependencies.json,dst=/workspace/requirements/checker-dependencies.json,readonly")
 if [[ $action == download || $action == prepare ]]; then
-    # The transport owns both networked containers and their cleanup. Do not
-    # put it beneath a signal-forwarding process-group killer.
-    source "$root/tools/inference_native.sh"
-    if controller_native 'checker acquisition' untimed stdio bash "$root/tools/docker.sh" run --proxy-user "$checker_host_uid:$checker_host_gid" \
-        "${worker[@]}" --mount "type=bind,src=$wheelhouse_directory,dst=/wheelhouse" \
+    checker_download "${worker[@]}" --mount "type=bind,src=$wheelhouse_directory,dst=/wheelhouse" \
         --entrypoint python3 "$base_image" -B -m tools.checker_dependencies download \
-        --declaration /workspace/requirements/checker-dependencies.json --directory /wheelhouse; then :; else
-        acquisition_status=$?
-        printf '%s' "$inference_diagnostic" >&2
-        exit "$acquisition_status"
-    fi
-    if ! "$inference_retirement_confirmed"; then exit 2; fi
+        --declaration /workspace/requirements/checker-dependencies.json --directory /wheelhouse
     if [[ $action == download ]]; then exit; fi
 fi
 
