@@ -90,14 +90,20 @@ inference_retirement_confirmed=true
 inference_cancellation_status=0
 caller_cancellation=0
 
-cancellation_stdout_allows_identity() {
-    local identifier=$1 output=$2
-    # Cancellation can precede create stdout, but cannot erase contradictory
-    # bytes already published there. CID-only recovery requires absent or
-    # provably empty stdout; every nonempty receipt must agree exactly.
-    if [[ ! -e "$output" && ! -L "$output" ]]; then return 0; fi
-    if [[ ! -f "$output" || -L "$output" ]]; then return 1; fi
-    if cmp -s -- "$output" /dev/null; then return 0; fi
+acquisition_identity_matches() {
+    local role=$1 identifier=$2 output=$scratch/$1-create/stdout
+    # A worker cannot be the proxy it uses. This also applies to a late CID
+    # after cancellation, when stdout can be absent or provably empty.
+    if [[ $role == worker && $identifier == "$proxy_id" ]]; then
+        pending_diagnostic+=$'Docker returned the running proxy ID for the acquisition worker.\n'
+        return 1
+    fi
+    operation_container_receipt "$identifier" "$scratch/$role.cid" || return 1
+    if [[ $3 == cancelled ]]; then
+        if [[ ! -e $output && ! -L $output ]]; then return 0; fi
+        if [[ ! -f $output || -L $output ]]; then return 1; fi
+        if cmp -s -- "$output" /dev/null; then return 0; fi
+    fi
     operation_container_receipt "$identifier" "$output"
 }
 
@@ -173,8 +179,7 @@ create_acquisition_container() {
     # status and complete private diagnostics permit startup.
     if operation_private_receipt "$receipts/stdout" \
         && IFS= read -r -N 64 candidate < "$receipts/stdout" \
-        && operation_container_receipt "$candidate" "$receipts/stdout" \
-        && operation_container_receipt "$candidate" "$scratch/$role.cid"; then
+        && acquisition_identity_matches "$role" "$candidate" created; then
         admitted_id=$candidate
     fi
     if [[ $create_status != 0 ]]; then
@@ -210,12 +215,9 @@ cleanup() {
             cid=$scratch/$role.cid
             if [[ $role == worker ]]; then identifier=$worker_id; else identifier=$proxy_id; fi
             if [[ -z $identifier && ! -e $cid && ! -L $cid ]]; then continue; fi
-            # A cancelled create can publish a CID before stdout. Contradictory
-            # bytes still forbid removal.
             if [[ -z $identifier && -f $cid && ! -L $cid && ( $native_cancellation != 0 || $caller_cancellation != 0 ) ]] \
                 && IFS= read -r -N 64 candidate < "$cid" \
-                && operation_container_receipt "$candidate" "$cid" \
-                && cancellation_stdout_allows_identity "$candidate" "$scratch/$role-create/stdout"; then
+                && acquisition_identity_matches "$role" "$candidate" cancelled; then
                 identifier=$candidate
             fi
             if ! operation_container_receipt "$identifier" "$cid"; then

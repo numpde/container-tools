@@ -13,6 +13,8 @@ import sys
 import tempfile
 import time
 import unittest
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 ENGINE_STUB = r"""#!/bin/bash
@@ -106,186 +108,142 @@ esac
 """
 
 
+@contextmanager
+def acquisition_process(**fixture_settings: str) -> Iterator[tuple[Path, subprocess.Popen[str]]]:
+    """Keep the fake engine alive until the launcher has joined its native clients."""
+    with tempfile.TemporaryDirectory() as fixture_directory:
+        engine_state = Path(fixture_directory)
+        binary = engine_state / "bin"
+
+        binary.mkdir()
+        (binary / "docker").symlink_to(Path(__file__).resolve())
+
+        launcher_environment = {
+            **os.environ,
+            "CONTAINER_TOOLS_SELECTED_DOCKER_ENDPOINT": "unix:///var/run/docker.sock",
+            "DOCKER_CONTEXT_INPUT_ORIGIN": "command line",
+            "DOCKER_CONTEXT_INPUT": "default",
+            "NETWORK_INTERFACE_INPUT": "lo",
+            "ENGINE_STATE": str(engine_state),
+            "PATH": str(binary) + ":" + os.environ["PATH"],
+            "PYTHONPATH": str(Path.cwd()),
+            **fixture_settings,
+        }
+
+        with subprocess.Popen(
+            ["bash", "tools/docker.sh", "run", "--proxy-user", f"{os.getuid()}:{os.getgid()}", "--pull", "never", "inert-image"],
+            env=launcher_environment,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        ) as launcher:
+            try:
+                yield (engine_state, launcher)
+            finally:
+                # Killing the launcher first leaves a separate client group holding its pipes.
+                if launcher.poll() is None:
+                    launcher.terminate()
+                    try:
+                        launcher.communicate(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        launcher.kill()
+                        raise
+
+                if (engine_state / "scratch").exists():
+                    receipt_directory = Path((engine_state / "scratch").read_text().strip())
+                    if receipt_directory.exists():
+                        shutil.rmtree(receipt_directory)
+
+
 class NetworkCancellationTests(unittest.TestCase):
     def test_unadmitted_started_worker_receipt_retires_owned_attach_without_container_removal(self):
         for receipt in ("missing", "malformed"):
-            with self.subTest(receipt=receipt), tempfile.TemporaryDirectory() as temporary:
-                state = Path(temporary)
-                binary = state / "bin"
-                binary.mkdir()
-                (binary / "docker").symlink_to(Path(__file__).resolve())
-                environment = {
-                    **os.environ,
-                    "CONTAINER_TOOLS_SELECTED_DOCKER_ENDPOINT": "unix:///var/run/docker.sock",
-                    "DOCKER_CONTEXT_INPUT_ORIGIN": "command line",
-                    "DOCKER_CONTEXT_INPUT": "default",
-                    "NETWORK_INTERFACE_INPUT": "lo",
-                    "ENGINE_STATE": str(state),
-                    "PATH": str(binary) + ":" + os.environ["PATH"],
-                    "PYTHONPATH": str(Path.cwd()),
-                    "ALTER_STARTED_RECEIPT": receipt,
-                }
-                process = subprocess.Popen(
-                    ["bash", "tools/docker.sh", "run", "--proxy-user", f"{os.getuid()}:{os.getgid()}", "--pull", "never", "inert-image"],
-                    env=environment,
-                    text=True,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    start_new_session=True,
+            with self.subTest(receipt=receipt), acquisition_process(ALTER_STARTED_RECEIPT=receipt) as (engine_state, launcher):
+                deadline = time.monotonic() + 5
+                while not (engine_state / "receipt-changed").exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                if not (engine_state / "receipt-changed").exists() and launcher.poll() is not None:
+                    _stdout, stderr = launcher.communicate(timeout=3)
+                    self.fail(f"Attach fixture stopped before receipt mutation: {stderr}")
+                self.assertTrue((engine_state / "receipt-changed").exists())
+                attach_pid = int((engine_state / "attach.pid").read_text())
+                os.kill(attach_pid, 0)
+                launcher.send_signal(signal.SIGTERM)
+                _stdout, stderr = launcher.communicate(timeout=3)
+                self.assertEqual(143, launcher.returncode, msg=stderr)
+                self.assertEqual("", stderr)
+                self.assertEqual(
+                    ["rm --force " + "c" * 64],
+                    [event for event in (engine_state / "events").read_text().splitlines() if event.startswith("rm ")],
                 )
-                try:
-                    deadline = time.monotonic() + 5
-                    while not (state / "receipt-changed").exists() and time.monotonic() < deadline:
-                        time.sleep(0.01)
-                    if not (state / "receipt-changed").exists() and process.poll() is not None:
-                        _stdout, stderr = process.communicate(timeout=3)
-                        self.fail(f"Attach fixture stopped before receipt mutation: {stderr}")
-                    self.assertTrue((state / "receipt-changed").exists())
-                    attach_pid = int((state / "attach.pid").read_text())
+                with self.assertRaises(ProcessLookupError):
                     os.kill(attach_pid, 0)
-                    process.send_signal(signal.SIGTERM)
-                    _stdout, stderr = process.communicate(timeout=3)
-                    self.assertEqual(143, process.returncode, msg=stderr)
-                    self.assertEqual("", stderr)
-                    self.assertEqual(
-                        ["rm --force " + "c" * 64],
-                        [event for event in (state / "events").read_text().splitlines() if event.startswith("rm ")],
-                    )
-                    with self.assertRaises(ProcessLookupError):
-                        os.kill(attach_pid, 0)
-                    scratch = Path((state / "scratch").read_text().strip())
-                    self.assertTrue(scratch.exists())
-                finally:
-                    if process.poll() is None:
-                        os.killpg(process.pid, signal.SIGKILL)
-                        process.communicate()
-                    if (state / "scratch").exists():
-                        scratch = Path((state / "scratch").read_text().strip())
-                        if scratch.exists():
-                            shutil.rmtree(scratch)
+                receipt_directory = Path((engine_state / "scratch").read_text().strip())
+                self.assertTrue(receipt_directory.exists())
 
     def test_term_during_identity_creation_removes_only_valid_receipted_containers(self):
-        for phase, nul_receipt, no_lf in (
-            ("proxy", False, False),
-            ("worker", False, False),
-            ("proxy", True, False),
-            ("worker", True, False),
-            ("proxy", False, True),
-            ("worker", False, True),
+        proxy_id = "c" * 64
+        worker_id = "d" * 64
+        remove_proxy = "rm --force " + proxy_id
+        remove_worker = "rm --force " + worker_id
+        repeated_id = {"ALTER_IDENTITY": "worker", "RECORDED_ID": proxy_id, "RETURNED_ID": proxy_id}
+
+        for phase, receipt_fault, cid_contents, stdout, expected_removals in (
+            ("proxy", {}, proxy_id + "\n", proxy_id, [remove_proxy]),
+            ("worker", {}, worker_id + "\n", worker_id, [remove_worker, remove_proxy]),
+            ("proxy", {"CID_NO_LF_PHASE": "proxy"}, proxy_id, proxy_id, [remove_proxy]),
+            ("worker", {"CID_NO_LF_PHASE": "worker"}, worker_id, worker_id, [remove_worker, remove_proxy]),
+            ("proxy", {"CID_NUL_PHASE": "proxy", "ALTER_IDENTITY": "proxy", "RETURNED_ID": ""}, proxy_id + "\0", "", []),
+            ("worker", {"CID_NUL_PHASE": "worker", "ALTER_IDENTITY": "worker", "RETURNED_ID": ""}, worker_id + "\0", "", [remove_proxy]),
+            ("worker", repeated_id, proxy_id + "\n", proxy_id, [remove_proxy]),
         ):
-            with self.subTest(phase=phase, nul_receipt=nul_receipt, no_lf=no_lf), tempfile.TemporaryDirectory() as temporary:
-                state = Path(temporary)
-                binary = state / "bin"
-                binary.mkdir()
-                (binary / "docker").symlink_to(Path(__file__).resolve())
-                environment = {
-                    **os.environ,
-                    "CONTAINER_TOOLS_SELECTED_DOCKER_ENDPOINT": "unix:///var/run/docker.sock",
-                    "DOCKER_CONTEXT_INPUT_ORIGIN": "command line",
-                    "DOCKER_CONTEXT_INPUT": "default",
-                    "NETWORK_INTERFACE_INPUT": "lo",
-                    "ENGINE_STATE": str(state),
-                    "DELAY_IDENTITY": phase,
-                    "PATH": str(binary) + ":" + os.environ["PATH"],
-                    "PYTHONPATH": str(Path.cwd()),
-                }
-                if nul_receipt:
-                    environment.update(CID_NUL_PHASE=phase, ALTER_IDENTITY=phase, RETURNED_ID="")
-                if no_lf:
-                    environment["CID_NO_LF_PHASE"] = phase
-                process = subprocess.Popen(
-                    ["bash", "tools/docker.sh", "run", "--proxy-user", f"{os.getuid()}:{os.getgid()}", "--pull", "never", "inert-image"],
-                    env=environment,
-                    text=True,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    start_new_session=True,
-                )
+            with (
+                self.subTest(phase=phase, receipt_fault=receipt_fault),
+                acquisition_process(DELAY_IDENTITY=phase, **receipt_fault) as (engine_state, launcher),
+            ):
+                expected_cid = cid_contents.encode()
+                expected_stdout = (stdout + "\n").encode()
+                deadline = time.monotonic() + 5
+                while not (engine_state / "delaying").exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue((engine_state / "delaying").exists())
+                receipt_directory = Path((engine_state / "scratch").read_text().strip())
+                self.assertEqual(expected_cid, (receipt_directory / f"{phase}.cid").read_bytes())
+                self.assertEqual(expected_stdout, (receipt_directory / f"{phase}-create/stdout").read_bytes())
+                self.assertFalse((engine_state / f"started-{phase}").exists())
+                launcher.send_signal(signal.SIGTERM)
                 try:
-                    deadline = time.monotonic() + 5
-                    while not (state / "delaying").exists() and time.monotonic() < deadline:
-                        time.sleep(0.01)
-                    self.assertTrue((state / "delaying").exists())
-                    scratch = Path((state / "scratch").read_text().strip())
-                    identifier = {"proxy": "c" * 64, "worker": "d" * 64}[phase].encode()
-                    if nul_receipt:
-                        expected_cid, expected_stdout = identifier + b"\0", b"\n"
-                    elif no_lf:
-                        expected_cid, expected_stdout = identifier, identifier + b"\n"
-                    else:
-                        expected_cid = expected_stdout = identifier + b"\n"
-                    self.assertEqual(expected_cid, (scratch / f"{phase}.cid").read_bytes())
-                    self.assertEqual(expected_stdout, (scratch / f"{phase}-create/stdout").read_bytes())
-                    self.assertFalse((state / f"started-{phase}").exists())
-                    process.send_signal(signal.SIGTERM)
-                    try:
-                        _stdout, stderr = process.communicate(timeout=3)
-                    except subprocess.TimeoutExpired:
-                        self.fail("Cancellation waited for an unidentified running worker instead of removing it")
-                    self.assertEqual(143, process.returncode, msg=stderr)
-                    if nul_receipt:
-                        self.assertFalse((state / f"removed-{phase}").exists(), msg=stderr)
-                        self.assertEqual("", stderr)
-                        self.assertNotIn("ignored null byte", stderr)
-                    else:
-                        self.assertTrue((state / f"removed-{phase}").exists(), msg=stderr)
-                    self.assertFalse((state / f"started-{phase}").exists())
-                    scratch = Path((state / "scratch").read_text().strip())
-                    # A cancelled create returns nonzero. Its private evidence
-                    # remains even after every admitted container was removed.
-                    self.assertFalse(scratch.is_symlink())
-                    self.assertTrue(scratch.is_dir())
-                    self.assertEqual(0o700, scratch.stat().st_mode & 0o777)
-                    self.assertEqual(expected_cid, (scratch / f"{phase}.cid").read_bytes())
-                    self.assertEqual(expected_stdout, (scratch / f"{phase}-create/stdout").read_bytes())
-                finally:
-                    if process.poll() is None:
-                        os.killpg(process.pid, signal.SIGKILL)
-                        process.communicate()
-                    if (state / "scratch").exists():
-                        scratch = Path((state / "scratch").read_text().strip())
-                        if scratch.exists():
-                            shutil.rmtree(scratch)
+                    _stdout, stderr = launcher.communicate(timeout=3)
+                except subprocess.TimeoutExpired:
+                    self.fail("Cancellation waited for an unidentified running worker instead of removing it")
+                self.assertEqual(143, launcher.returncode, msg=stderr)
+                engine_commands = (engine_state / "events").read_text().splitlines()
+
+                self.assertEqual(expected_removals, [engine_command for engine_command in engine_commands if engine_command.startswith("rm ")], msg=stderr)
+                self.assertEqual("", stderr)
+                self.assertFalse((engine_state / f"started-{phase}").exists())
+                receipt_directory = Path((engine_state / "scratch").read_text().strip())
+                # A cancelled create returns nonzero. Its private evidence
+                # remains even after every admitted container was removed.
+                self.assertFalse(receipt_directory.is_symlink())
+                self.assertTrue(receipt_directory.is_dir())
+                self.assertEqual(0o700, receipt_directory.stat().st_mode & 0o777)
+                self.assertEqual(expected_cid, (receipt_directory / f"{phase}.cid").read_bytes())
+                self.assertEqual(expected_stdout, (receipt_directory / f"{phase}-create/stdout").read_bytes())
 
 
 class ContainerIdentityTests(unittest.TestCase):
     """Only an admitted exact container identity can authorize native effects."""
 
     def operation(self, additions):
-        with tempfile.TemporaryDirectory() as temporary:
-            state = Path(temporary)
-            binary = state / "bin"
-            binary.mkdir()
-            (binary / "docker").symlink_to(Path(__file__).resolve())
-            environment = {
-                **os.environ,
-                "CONTAINER_TOOLS_SELECTED_DOCKER_ENDPOINT": "unix:///var/run/docker.sock",
-                "DOCKER_CONTEXT_INPUT_ORIGIN": "command line",
-                "DOCKER_CONTEXT_INPUT": "default",
-                "NETWORK_INTERFACE_INPUT": "lo",
-                "ENGINE_STATE": str(state),
-                "PATH": str(binary) + ":" + os.environ["PATH"],
-                "PYTHONPATH": str(Path.cwd()),
-                "WORKER_STATUS": "0",
-                **additions,
-            }
-            try:
-                result = subprocess.run(
-                    ["bash", "tools/docker.sh", "run", "--proxy-user", f"{os.getuid()}:{os.getgid()}", "--pull", "never", "inert-image"],
-                    env=environment,
-                    text=True,
-                    capture_output=True,
-                    timeout=5,
-                    check=False,
-                )
-                events = (state / "events").read_text().splitlines()
-                scratch = Path((state / "scratch").read_text().strip())
-                return result, events, scratch.exists()
-            finally:
-                if (state / "scratch").exists():
-                    scratch = Path((state / "scratch").read_text().strip())
-                    if scratch.exists():
-                        shutil.rmtree(scratch)
+        with acquisition_process(**({"WORKER_STATUS": "0"} | additions)) as (engine_state, launcher):
+            (stdout, stderr) = launcher.communicate(timeout=5)
+            result = subprocess.CompletedProcess(launcher.args, launcher.returncode, stdout, stderr)
+            events = (engine_state / "events").read_text().splitlines()
+            receipt_directory = Path((engine_state / "scratch").read_text().strip())
+
+            return (result, events, receipt_directory.exists())
 
     def assert_identity_rejected(self, phase, returned, recorded, *, receipt_additions=None):
         # silent-defaults: allow-contract -- Omitted receipt additions use the supplied identity bytes unchanged; selected additions inject a distinct receipt fault; proof=tests/repository/test_network_cancellation.py::ContainerIdentityTests.test_nul_bearing_cid_receipts_never_authorize_start_or_removal
@@ -311,7 +269,10 @@ class ContainerIdentityTests(unittest.TestCase):
                 with self.subTest(phase=phase, identity=identity):
                     self.assert_identity_rejected(phase, identity, identity)
 
-    def test_mismatched_full_ids_never_authorize_start_or_removal(self):
+    def test_conflicting_full_ids_never_authorize_start_or_removal(self) -> None:
+        """A worker ID must match its CID and differ from the already running proxy."""
+        self.assert_identity_rejected("worker", "c" * 64, "c" * 64)
+
         for phase, returned in (("proxy", "c" * 64), ("worker", "d" * 64)):
             with self.subTest(phase=phase):
                 self.assert_identity_rejected(phase, returned, "e" * 64)
