@@ -30,14 +30,11 @@ checker_begin() {
 checker_call() {
     local status=0
     if ! "$inference_retirement_confirmed"; then
-        retain_operation=true
         operation_diagnostic+=$'Cannot dispatch another checker client: previous local process retirement is unconfirmed.\n'
         return 2
     fi
-    if inference_native "$@"; then :; else status=$?; fi
+    inference_native "$@" || status=$?
     operation_diagnostic+=$inference_diagnostic
-    if ! "$inference_retirement_confirmed"; then retain_operation=true; fi
-    if [[ $inference_cancellation_status != 0 ]]; then return "$inference_cancellation_status"; fi
     return "$status"
 }
 
@@ -84,17 +81,17 @@ checker_create() {
         || ! operation_container_receipt "$identifier" "$cid" \
         || ! cmp -s "$receipt" <(printf '%s\n' "$identifier"); then
         printf -v operation_diagnostic '%sCannot confirm checker create output and private CID receipt at %q (status %s).\n' "$operation_diagnostic" "$operation_directory" "$status"
-        if [[ $status == 0 ]]; then return 2; fi
-        return "$status"
-    fi
-    if [[ " ${checker_containers[*]} " == *" $identifier "* ]]; then
+    elif [[ " ${checker_containers[*]} " == *" $identifier "* ]]; then
         operation_diagnostic+=$'Checker create repeated an admitted container ID.\n'
-        return 2
+    else
+        checker_containers+=("$identifier")
+        if [[ $status != 0 ]]; then return "$status"; fi
+        create_pending=false
+        operation_container=$identifier
+        return 0
     fi
-    checker_containers+=("$identifier")
-    if [[ $status != 0 ]]; then return "$status"; fi
-    create_pending=false
-    operation_container=$identifier
+    if [[ $status == 0 ]]; then return 2; fi
+    return "$status"
 }
 
 checker_run() {

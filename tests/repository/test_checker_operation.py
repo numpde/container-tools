@@ -31,12 +31,13 @@ case "$1" in
         printf '%s\\n' "${3#*=}" > "$PROBE_REPORT.label"
         shift
         while [[ $1 != --cidfile ]]; do shift; done
-        if [[ $2 == */container-2.cid ]]; then identifier=${identifier//a/c}; fi
+        if [[ $2 == */container-2.cid && $PROBE_SCENARIO == two-grants ]]; then identifier=${identifier//a/c}; fi
         printf '%s' "$identifier" > "$2"
         printf '%s\\n' "$2" > "$PROBE_STATE"
         if [[ $PROBE_SCENARIO == no-create-output ]]; then exit 7; fi
         printf '%s\\n' "$identifier"
         if [[ $PROBE_SCENARIO == uncertain-create ]]; then exit 7; fi
+        if [[ $2 == */container-2.cid && $PROBE_SCENARIO == interrupted-duplicate ]]; then exit 143; fi
         ;;
     start)
         if [[ $PROBE_SCENARIO == changed-cid ]]; then
@@ -102,8 +103,8 @@ if [[ $PROBE_SCENARIO == unknown-retirement ]]; then
 fi
 budget=10
 if [[ $PROBE_SCENARIO == attachment-timeout ]]; then budget=1; fi
-if [[ $PROBE_SCENARIO == two-grants ]]; then checker_run "$budget" inert-image; fi
-if checker_run "$budget" inert-image; then exit 0; else exit "$?"; fi
+if [[ $PROBE_SCENARIO == two-grants || $PROBE_SCENARIO == *-duplicate ]]; then checker_run "$budget" inert-image; fi
+checker_run "$budget" inert-image
 '''
         return ["bash", "-c", script, "bash", str(ROOT)], self.environment | {"PROBE_SCENARIO": scenario}
 
@@ -115,6 +116,7 @@ if checker_run "$budget" inert-image; then exit 0; else exit "$?"; fi
         return paths
 
     def run_probe(self, scenario):
+        (self.directory / "calls").unlink(missing_ok=True)
         (self.directory / "report.removed").unlink(missing_ok=True)
 
         command, environment = self.invocation(scenario)
@@ -198,19 +200,25 @@ if checker_run "$budget" inert-image; then exit 0; else exit "$?"; fi
         self.assertEqual(23, result.returncode, msg=result.stderr)
         self.assertTrue(all(path.is_dir() for path in self.owned_paths()))
 
-    def test_failed_create_without_identity_cannot_authorize_label_cleanup(self) -> None:
-        checker_run = self.run_probe("no-create-output")
+    def test_failed_create_uses_only_distinct_receipts_for_cleanup(self) -> None:
+        retirement_calls = ["inspect", "rm", "ps", "ps"]
+        duplicate_calls = ["create", "start", "create", *retirement_calls]
 
-        self.assertEqual(7, checker_run.returncode, msg=checker_run.stderr)
-        self.assertEqual(["create"], (self.directory / "calls").read_text().splitlines())
-        self.assertTrue(all(owned_directory.is_dir() for owned_directory in self.owned_paths()))
+        for (create_reply, expected_checker_status, expected_calls) in (
+            ("no-create-output", 7, ["create"]),
+            ("uncertain-create", 7, ["create", *retirement_calls]),
+            ("successful-duplicate", 2, duplicate_calls),
+            ("interrupted-duplicate", 143, duplicate_calls),
+        ):
+            with self.subTest(create_reply=create_reply):
+                checker_run = self.run_probe(create_reply)
 
-    def test_failed_create_with_complete_identity_allows_only_cleanup(self) -> None:
-        checker_run = self.run_probe("uncertain-create")
+                self.assertEqual(expected_checker_status, checker_run.returncode, msg=checker_run.stderr)
+                self.assertEqual(expected_calls, (self.directory / "calls").read_text().splitlines())
+                self.assertTrue(all(owned_directory.is_dir() for owned_directory in self.owned_paths()))
 
-        self.assertEqual(7, checker_run.returncode, msg=checker_run.stderr)
-        self.assertEqual(["create", "inspect", "rm", "ps", "ps"], (self.directory / "calls").read_text().splitlines())
-        self.assertTrue(all(owned_directory.is_dir() for owned_directory in self.owned_paths()))
+                if "rm" in expected_calls:
+                    self.assertEqual(["a" * 64], (self.directory / "report.removed").read_text().splitlines())
 
     def test_unknown_local_retirement_forbids_next_dispatch_and_cleanup(self):
         result = self.run_probe("unknown-retirement")
