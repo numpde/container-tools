@@ -72,12 +72,9 @@ fi
 
 source "$root/tools/checker_operation.sh"
 if "$printing"; then
-    checker_host_uid=$uid checker_host_gid=$gid
+    checker_user=$uid:$gid
 else
-    checker_begin
-    checker_host_identity "$base_image" python3 "$uid" "$gid" || {
-        printf '%s\n' 'Cannot map the artifact owner into the selected engine.' >&2; exit 2;
-    }
+    checker_begin_with_identity "$base_image" "$uid" "$gid"
 fi
 source_root=$root
 if [[ $action == build || $action == package ]]; then
@@ -90,7 +87,7 @@ if [[ $action == build || $action == package ]]; then
         packages/linux-idmap requirements tools
 fi
 
-worker=(--pull never --read-only --user "$checker_host_uid:$checker_host_gid" --cap-drop ALL --security-opt no-new-privileges:true
+worker=(--pull never --read-only --user "$checker_user" --cap-drop ALL --security-opt no-new-privileges:true
     --cpus 2 --memory 1g --memory-swap 1g --pids-limit 128
     --tmpfs /tmp:rw,nosuid,nodev,noexec,size=256m --workdir /workspace
     --env CONTAINER_TOOLS_IN_CONTAINER=1

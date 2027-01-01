@@ -29,21 +29,19 @@ else
     require_wheelhouse_pool
 fi
 source "$root/tools/checker_operation.sh"
-checker_begin
-checker_host_identity "$base_image" python3 "$uid" "$gid" || {
-    printf '%s\n' 'Cannot map the wheelhouse owner into the selected engine.' >&2; exit 2;
-}
+checker_begin_with_identity "$base_image" "$uid" "$gid"
 
-worker=(--pull never --read-only --user "$checker_host_uid:$checker_host_gid" --cap-drop ALL --security-opt no-new-privileges:true
+worker=(--pull never --read-only --user "$checker_user" --cap-drop ALL --security-opt no-new-privileges:true
     --cpus 2 --memory 512m --memory-swap 512m --pids-limit 64
     --tmpfs /tmp:rw,nosuid,nodev,noexec,size=64m --workdir /workspace
-    --env CONTAINER_TOOLS_IN_CONTAINER=1 --env PYTHONDONTWRITEBYTECODE=1 --env PYTHONPATH=/workspace
+    --env CONTAINER_TOOLS_IN_CONTAINER=1 --env PYTHONDONTWRITEBYTECODE=1 --env PYTHONPATH=/workspace)
+checkout_worker=("${worker[@]}"
     --mount "type=bind,src=$root/tools/checker_dependencies.py,dst=/workspace/tools/checker_dependencies.py,readonly"
     --mount "type=bind,src=$root/tools/artifacts.py,dst=/workspace/tools/artifacts.py,readonly"
     --mount "type=bind,src=$root/tools/container_guard.py,dst=/workspace/tools/container_guard.py,readonly"
     --mount "type=bind,src=$root/requirements/checker-dependencies.json,dst=/workspace/requirements/checker-dependencies.json,readonly")
 if [[ $action == download || $action == prepare ]]; then
-    checker_download "${worker[@]}" --mount "type=bind,src=$wheelhouse_directory,dst=/wheelhouse" \
+    checker_download "${checkout_worker[@]}" --mount "type=bind,src=$wheelhouse_directory,dst=/wheelhouse" \
         --entrypoint python3 "$base_image" -B -m tools.checker_dependencies download \
         --declaration /workspace/requirements/checker-dependencies.json --directory /wheelhouse
     if [[ $action == download ]]; then exit; fi
@@ -51,7 +49,7 @@ fi
 
 source "$root/tools/checker_inputs.sh"
 if [[ $action == check ]]; then
-    checker_run 60 --network none "${worker[@]}" --mount "type=bind,src=$wheelhouse_directory,dst=/wheelhouse,readonly" \
+    checker_run 60 --network none "${checkout_worker[@]}" --mount "type=bind,src=$wheelhouse_directory,dst=/wheelhouse,readonly" \
         --entrypoint python3 "$base_image" -B -m tools.checker_dependencies check \
         --declaration /workspace/requirements/checker-dependencies.json --directory /wheelhouse
     exit
@@ -70,9 +68,7 @@ if [[ $captured != "$expected" ]]; then
 fi
 build_base_image=$(bash -eu -c 'source "$1"; printf "%s" "$base_image"' bash "$context/tools/base_image.sh")
 # All build-mounted tools and declarations now come from the captured context.
-checker_run 60 --pull never --network none --read-only --user "$checker_host_uid:$checker_host_gid" --cap-drop ALL --security-opt no-new-privileges:true \
-    --cpus 2 --memory 512m --memory-swap 512m --pids-limit 64 --tmpfs /tmp:rw,nosuid,nodev,noexec,size=64m \
-    --workdir /workspace --env CONTAINER_TOOLS_IN_CONTAINER=1 --env PYTHONDONTWRITEBYTECODE=1 --env PYTHONPATH=/workspace \
+checker_run 60 --network none "${worker[@]}" \
     --mount "type=bind,src=$context/tools,dst=/workspace/tools,readonly" \
     --mount "type=bind,src=$context/requirements,dst=/workspace/requirements,readonly" \
     --mount "type=bind,src=$wheelhouse_directory,dst=/wheelhouse,readonly" \

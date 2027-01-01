@@ -43,7 +43,7 @@ class CheckerProvisioningTests(unittest.TestCase):
     def _stub_engine(self) -> None:
         with (self.root / "tools/checker_operation.sh").open("a") as checker_script:
             checker_script.write("""
-checker_host_identity() { checker_host_uid=0; checker_host_gid=0; export CHECKER_PID=$BASHPID; }
+checker_begin_with_identity() { checker_begin; checker_user=0:0; export CHECKER_PID=$BASHPID; }
 docker_client_prepare() { select_docker_context; }
 docker_client_cleanup() { echo retired; }
 checker_run() { printf '%s\\0' "$@" > "$PROVISION_ARGUMENTS"; }
@@ -128,12 +128,12 @@ if fingerprint=$(checker_fingerprint); then exit 99; else exit "$?"; fi
         self.assertEqual(7, result.returncode, msg=result.stderr)
 
     def test_source_mutation_during_capture_refuses_build_dispatch(self):
-        (self.root / "tools/checker_operation.sh").write_text('''checker_begin() {
+        (self.root / "tools/checker_operation.sh").write_text('''checker_begin_with_identity() {
+    checker_user=0:0
     operation_directory=$root/probe
     operation_diagnostic=
     mkdir "$operation_directory"
 }
-checker_host_identity() { checker_host_uid=0; checker_host_gid=0; }
 checker_run() { touch "$root/dispatched"; }
 ''')
         result = self.shell('''root=$1
@@ -149,6 +149,31 @@ bash "$root/tools/checker.sh" build
         self.assertEqual(2, result.returncode, msg=result.stderr)
         self.assertIn("# changed during copy", (self.root / "tools/base_image.sh").read_text())
         self.assertFalse((self.root / "dispatched").exists())
+
+    def test_identity_probe_requires_one_exact_running_container(self) -> None:
+        """Use the first real mapping so the fixture works with rootless and rootful checkers."""
+
+        identity_check = self.shell(r"""
+root=$1
+source "$root/tools/checker_operation.sh"
+docker_client_prepare() { :; }
+docker_client_cleanup() { :; }
+checker_create() { printf -v operation_container '%064d' 1; }
+checker_metadata() { printf '%s %s true%b\n' "$operation_container" "$$" "$suffix" > "$1"; }
+read -r inside_uid outside_uid _ < /proc/$$/uid_map
+read -r inside_gid outside_gid _ < /proc/$$/gid_map
+for suffix in '' '\0' '\nextra'; do
+    status=0
+    (checker_begin_with_identity inert "$outside_uid" "$outside_gid" && [[ $checker_user == "$inside_uid:$inside_gid" ]]) || status=$?
+    echo "$status"
+done
+checker_metadata() { [[ $2 == start ]] || return 143; }
+checker_begin_with_identity inert "$outside_uid" "$outside_gid"
+""")
+
+        self.assertEqual(143, identity_check.returncode, msg=identity_check.stderr)
+        self.assertEqual(["0", "2", "2"], identity_check.stdout.splitlines())
+        self.assertEqual(2, identity_check.stderr.count("Expected one running identity probe"))
 
     def test_image_admission_requires_matching_exact_metadata_and_preserves_cancellation(self):
         for scenario, expected in (("valid", 0), ("wrong-label", 2), ("nul", 2), ("cancelled", 143), ("missing", 1)):

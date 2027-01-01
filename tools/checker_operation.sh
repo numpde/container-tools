@@ -46,7 +46,7 @@ checker_call() {
 checker_download() {
     local status=0
     controller_native 'dependency acquisition' untimed stdio bash "$root/tools/docker.sh" run \
-        --proxy-user "$checker_host_uid:$checker_host_gid" "$@" || status=$?
+        --proxy-user "$checker_user" "$@" || status=$?
     operation_diagnostic+=$inference_diagnostic
     if [[ $status != 0 ]]; then return "$status"; fi
     "$inference_retirement_confirmed" || return 2
@@ -106,17 +106,32 @@ checker_run() {
 
 # Find the container identity that writes as the calling host user. The probe
 # uses the same selected engine as the worker and carries no host mounts.
-checker_host_identity() {
-    local image=$1 python=$2 host_uid=$3 host_gid=$4 pid running
+checker_begin_with_identity() {
+    checker_begin || return "$?"
+    local image=$1 host_uid=$2 host_gid=$3 pid receipt=$operation_directory/identity-pid
     checker_create --pull never --network none --read-only --user 0:0 --cap-drop ALL \
         --security-opt no-new-privileges:true --cpus 1 --memory 64m --memory-swap 64m --pids-limit 16 \
-        --entrypoint "$python" "$image" -I -B -c 'import time; time.sleep(30)' || return 2
-    checker_metadata "$operation_directory/identity-start" start "$operation_container" || return 2
-    checker_metadata "$operation_directory/identity-pid" inspect --format '{{.State.Pid}} {{.State.Running}}' "$operation_container" || return 2
-    read -r pid running < "$operation_directory/identity-pid" || return 2
-    [[ $pid =~ ^[1-9][0-9]*$ && $running == true ]] || return 2
-    checker_host_uid=$(awk -v id="$host_uid" '$2 <= id && id < $2 + $3 {printf "%.0f\n", $1 + id - $2; found=1; exit} END {if (!found) exit 1}' "/proc/$pid/uid_map") || return 2
-    checker_host_gid=$(awk -v id="$host_gid" '$2 <= id && id < $2 + $3 {printf "%.0f\n", $1 + id - $2; found=1; exit} END {if (!found) exit 1}' "/proc/$pid/gid_map") || return 2
+        --entrypoint python3 "$image" -I -B -c 'import time; time.sleep(30)' || return "$?"
+    checker_metadata "$operation_directory/identity-start" start "$operation_container" || return "$?"
+    checker_metadata "$receipt" inspect --format '{{.Id}} {{.State.Pid}} {{.State.Running}}' "$operation_container" || return "$?"
+    if ! read -r _ pid _ < "$receipt" || [[ ! $pid =~ ^[1-9][0-9]*$ ]] || ! cmp -s "$receipt" - <<< "$operation_container $pid true"; then
+        operation_diagnostic+=$'Expected one running identity probe with its original container ID and a positive PID.\n'
+        return 2
+    fi
+    # Stay in one proc directory so PID reuse cannot mix two processes' maps.
+    checker_user=$(
+        cd -- "/proc/$pid" || exit 2
+        awk -v uid="$host_uid" -v gid="$host_gid" '
+            FNR == 1 { id = FILENAME == "uid_map" ? uid : gid }
+            $2 <= id && id < $2 + $3 { mapped[FILENAME] = $1 + id - $2 }
+            END {
+                if (!("uid_map" in mapped && "gid_map" in mapped)) exit 1
+                printf "%.0f:%.0f\n", mapped["uid_map"], mapped["gid_map"]
+            }' uid_map gid_map
+    ) || {
+        printf -v operation_diagnostic '%sCannot map host user %s:%s through the running checker probe %s.\n' "$operation_diagnostic" "$host_uid" "$host_gid" "$operation_container"
+        return 2
+    }
 }
 
 checker_require_absence() {
