@@ -21,8 +21,6 @@ fi
 if [[ $action != download ]]; then
     require_wheelhouse_pool
 elif ! "$printing"; then
-    source "$root/tools/acquisition_interface.sh"
-    select_acquisition_interface
     mkdir -p -- "$wheelhouse_directory"
 fi
 case "$action" in
@@ -94,12 +92,31 @@ worker=(--pull never --read-only --user "$checker_user" --cap-drop ALL --securit
     --env PYTHONDONTWRITEBYTECODE=1 --env PYTHONPATH=/workspace
     --mount "type=bind,src=$source_root/tools,dst=/workspace/tools,readonly")
 if [[ $action != build ]]; then
-    worker+=(--mount "type=bind,src=$source_root/requirements/linux-idmap-build.lock,dst=/idmap-build.lock,readonly")
+    build_lock=$source_root/requirements/linux-idmap-build.lock
+    if [[ $action == download ]] && ! "$printing"; then
+        # The offline decision and the routed worker must see the same pins.
+        [[ -f $build_lock && ! -L $build_lock ]] || { printf 'Expected a regular build lock at %q.\n' "$build_lock" >&2; exit 2; }
+        install -m 0444 -- "$build_lock" "$operation_directory/idmap-build.lock"
+        build_lock=$operation_directory/idmap-build.lock
+    fi
+    worker+=(--mount "type=bind,src=$build_lock,dst=/idmap-build.lock,readonly")
 fi
 if [[ $action == download ]]; then
     if "$printing"; then
         download=(bash "$root/tools/docker.sh" --print run --proxy-user "$uid:$gid")
     else
+        probe=$operation_directory/wheel-selection
+        checker_run 60 "${worker[@]}" --network none \
+            --mount "type=bind,src=$wheelhouse_directory,dst=/wheelhouse,readonly" \
+            --entrypoint python3 "$base_image" -B -m tools.wheelhouse probe --pool /wheelhouse --lock /idmap-build.lock > "$probe"
+        if cmp -s "$probe" - <<< ready; then
+            printf '%s\n' 'All locked wheels are already available in WHEELHOUSE.'
+            exit
+        fi
+        if ! cmp -s "$probe" - <<< missing; then
+            printf '%s\n' 'Cannot confirm missing linux-idmap wheels. No download was started.' >&2
+            exit 2
+        fi
         download=(checker_download)
     fi
     "${download[@]}" "${worker[@]}" --mount "type=bind,src=$wheelhouse_directory,dst=/wheelhouse" \

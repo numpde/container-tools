@@ -71,10 +71,30 @@ checker_run() { printf '%s\\0' "$@" > "$PROVISION_ARGUMENTS"; }
         self.assertIn("download", arguments)
         self.assertFalse(any("docker.sock" in value for value in arguments))
 
+    def test_idmap_download_requires_a_successful_offline_missing_result(self):
+        self._stub_engine()
+        (self.root / "tools/docker.sh").write_text('echo "$@" > "$PROVISION_ARGUMENTS.routed"')
+        routed = self.root / "arguments.routed"
+        with (self.root / "tools/checker_operation.sh").open("a") as checker:
+            checker.write('checker_run() { echo "$@" > "$PROVISION_ARGUMENTS"; echo "$CACHE"; return "$STATUS"; }\n')
+
+        for state, status in (("ready", 0), ("missing", 1), ("unknown", 0), ("missing", 0)):
+            with self.subTest(state=state, status=status):
+                routed.unlink(missing_ok=True)
+                self.environment.update(CACHE=state, STATUS=str(status))
+                result = self.invoke_make("packages/linux-idmap/download", wheelhouse=".", interface="lo")
+                probe = self.record.read_text()
+                self.assertIn("--network none", probe)
+                self.assertIn("dst=/wheelhouse,readonly", probe)
+                self.assertEqual(state == "missing" and status == 0, routed.exists())
+                self.assertEqual(state != "unknown" and status == 0, result.returncode == 0, msg=result.stderr)
+
     def test_download_cancellation_reaches_the_transport_before_checker_cleanup(self) -> None:
         """Signal only the caller so terminal group delivery cannot mask missing forwarding."""
         self._stub_engine()
 
+        with (self.root / "tools/checker_operation.sh").open("a") as checker:
+            checker.write("checker_run() { echo missing; }\n")
         (self.root / "tools/docker.sh").write_text("""trap 'echo stopped; exit 143' TERM
 kill -TERM "$CHECKER_PID"
 sleep 2
